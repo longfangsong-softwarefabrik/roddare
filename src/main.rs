@@ -4,22 +4,22 @@
 //! (once per Machine). `roddare init` runs both for the first Machine;
 //! `roddare join` runs only a Keeper.
 
+mod application;
 mod client;
-mod coordinator;
-mod keeper;
-mod placement;
-mod state;
-mod types;
+mod domain;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use domain::{LabelConstraint, ServiceSpec};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use types::*;
 
 #[derive(Parser)]
-#[command(name = "roddare", about = "A cluster manager for a handful of machines")]
+#[command(
+    name = "roddare",
+    about = "A cluster manager for a handful of machines"
+)]
 struct Cli {
     /// Coordinator address used by client commands.
     #[arg(
@@ -97,7 +97,11 @@ enum ServiceCmd {
         command: Vec<String>,
     },
     /// List Services.
-    Ls,
+    Ls {
+        /// Print the raw API response as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a Service.
     Rm { name: String },
 }
@@ -105,7 +109,11 @@ enum ServiceCmd {
 #[derive(Subcommand)]
 enum MachineCmd {
     /// List Machines.
-    Ls,
+    Ls {
+        /// Print the raw API response as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Add or remove custom labels (k=v to add, k- to remove), repeatable.
     Label {
         machine: String,
@@ -118,34 +126,58 @@ enum MachineCmd {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Init { name, listen, state, labels } => {
-            cmd_init(name, listen, state, parse_labels(&labels)?).await
-        }
-        Cmd::Join { coordinator_addr, name, labels } => {
-            let cfg = keeper::Config {
+        Cmd::Init {
+            name,
+            listen,
+            state,
+            labels,
+        } => cmd_init(name, listen, state, parse_key_values(&labels)?).await,
+        Cmd::Join {
+            coordinator_addr,
+            name,
+            labels,
+        } => {
+            let cfg = application::keeper::Config {
                 machine: name,
                 coordinator: normalize_url(&coordinator_addr),
-                labels: parse_labels(&labels)?,
+                labels: parse_key_values(&labels)?,
             };
-            keeper::run(cfg).await
+            // SIGTERM/SIGINT shut the Keeper down cleanly; its Instances keep
+            // running (ADR 0003) and a restarted Keeper adopts them by label.
+            let keeper = application::keeper::run(cfg);
+            tokio::select! {
+                res = keeper => res,
+                _ = shutdown_signal() => Ok(()),
+            }
         }
         Cmd::Service { cmd } => match cmd {
-            ServiceCmd::Run { name, image, env, on, constraints, command } => {
+            ServiceCmd::Run {
+                name,
+                image,
+                env,
+                on,
+                constraints,
+                command,
+            } => {
                 let spec = ServiceSpec {
                     name,
                     image,
-                    command: if command.is_empty() { None } else { Some(command) },
-                    env: parse_labels(&env)?,
+                    command: if command.is_empty() {
+                        None
+                    } else {
+                        Some(command)
+                    },
+                    env: parse_key_values(&env)?,
                     on,
                     constraints: parse_constraints(&constraints)?,
                 };
                 client::service_run(&cli.coordinator, &spec).await
             }
-            ServiceCmd::Ls => client::service_ls(&cli.coordinator).await,
+            ServiceCmd::Ls { json } => client::service_ls(&cli.coordinator, json).await,
             ServiceCmd::Rm { name } => client::service_rm(&cli.coordinator, &name).await,
         },
         Cmd::Machine { cmd } => match cmd {
-            MachineCmd::Ls => client::machine_ls(&cli.coordinator).await,
+            MachineCmd::Ls { json } => client::machine_ls(&cli.coordinator, json).await,
             MachineCmd::Label { machine, changes } => {
                 let (add, remove) = parse_label_changes(&changes)?;
                 client::machine_label(&cli.coordinator, &machine, add, remove).await
@@ -161,12 +193,15 @@ async fn cmd_init(
     state_path: PathBuf,
     labels: BTreeMap<String, String>,
 ) -> Result<()> {
-    let desired = state::load(&state_path).await?;
-    let coord = Arc::new(coordinator::Coordinator::new(state_path.clone(), desired));
+    let desired = domain::load(&state_path).await?;
+    let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
+        state_path.clone(),
+        desired,
+    ));
     // Place anything left unassigned by a previous run.
-    coord.place_pending().await?;
+    coord.place_unassigned_services().await?;
 
-    let app = coordinator::router(coord);
+    let app = application::coordinator::router(coord);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
@@ -183,12 +218,41 @@ async fn cmd_init(
         .1;
     let keeper_url = format!("http://127.0.0.1:{port}");
 
-    let server = async { axum::serve(listener, app).await.context("Coordinator server error") };
-    let keeper = keeper::run(keeper::Config { machine: name, coordinator: keeper_url, labels });
+    let server = async {
+        axum::serve(listener, app)
+            .await
+            .context("Coordinator server error")
+    };
+    let keeper = application::keeper::run(application::keeper::Config {
+        machine: name,
+        coordinator: keeper_url,
+        labels,
+    });
+    // SIGTERM/SIGINT shut the process down cleanly. Instances keep running
+    // (ADR 0003); a restarted Coordinator adopts them by label.
     tokio::select! {
         res = server => res,
         res = keeper => res,
+        _ = shutdown_signal() => Ok(()),
     }
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM on Unix.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.expect("listen for Ctrl-C");
+    }
+    eprintln!("roddare: shutting down on signal; Instances keep running");
 }
 
 fn normalize_url(addr: &str) -> String {
@@ -200,7 +264,7 @@ fn normalize_url(addr: &str) -> String {
 }
 
 /// Parse `k=v` items into a map. Used for `--label`, `--env`.
-fn parse_labels(items: &[String]) -> Result<BTreeMap<String, String>> {
+fn parse_key_values(items: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for item in items {
         let (k, v) = item
@@ -224,7 +288,10 @@ fn parse_constraints(items: &[String]) -> Result<Vec<LabelConstraint>> {
             if key.is_empty() {
                 bail!("constraint key must not be empty in {item:?}");
             }
-            Ok(LabelConstraint { key: key.to_string(), value: value.to_string() })
+            Ok(LabelConstraint {
+                key: key.to_string(),
+                value: value.to_string(),
+            })
         })
         .collect()
 }
@@ -245,7 +312,7 @@ fn parse_label_changes(items: &[String]) -> Result<(BTreeMap<String, String>, Ve
                 .with_context(|| format!("expected k=v or k-, got {item:?}"))?;
             if k.is_empty() {
                 bail!("label key must not be empty in {item:?}");
-        }
+            }
             add.insert(k.to_string(), v.to_string());
         }
     }
@@ -258,7 +325,7 @@ mod tests {
 
     #[test]
     fn label_changes_parse_adds_and_removes() {
-        let items: Vec<String> = ["gpu=true", "disk-", "=bad".into(), "x=y-".into()]
+        let items: Vec<String> = ["gpu=true", "disk-", "=bad", "x=y-"]
             .iter()
             .map(|s| s.to_string())
             .collect();

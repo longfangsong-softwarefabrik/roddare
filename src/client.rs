@@ -1,8 +1,11 @@
 //! The command line's side of the HTTP/JSON API. The CLI is only a client:
 //! everything it does is available programmatically from day one.
 
-use crate::types::*;
-use anyhow::{bail, Context, Result};
+use crate::application::coordinator::{
+    ErrorResponse, LabelsRequest, MachineView, ServiceStateView, ServiceView,
+};
+use crate::domain::ServiceSpec;
+use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -35,7 +38,9 @@ impl Client {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<reqwest::Response> {
-        let mut req = self.http.request(method, format!("{}{path}", self.coordinator));
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.coordinator));
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -72,12 +77,21 @@ pub async fn service_run(coordinator: &str, spec: &ServiceSpec) -> Result<()> {
     let body = serde_json::to_value(spec)?;
 
     // A transport error here propagates; only a 404 means "does not exist".
-    let exists = client.request(Method::GET, &path, None).await?.status().is_success();
+    let exists = client
+        .request(Method::GET, &path, None)
+        .await?
+        .status()
+        .is_success();
     if exists {
         Client::check(client.request(Method::PUT, &path, Some(&body)).await?).await?;
         println!("service '{}' updated", spec.name);
     } else {
-        Client::check(client.request(Method::POST, "/api/v1/services", Some(&body)).await?).await?;
+        Client::check(
+            client
+                .request(Method::POST, "/api/v1/services", Some(&body))
+                .await?,
+        )
+        .await?;
         println!("service '{}' submitted", spec.name);
     }
     Ok(())
@@ -95,8 +109,14 @@ pub async fn service_rm(coordinator: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn service_ls(coordinator: &str) -> Result<()> {
-    let views: Vec<ServiceView> = Client::new(coordinator).get_json("/api/v1/services").await?;
+pub async fn service_ls(coordinator: &str, json: bool) -> Result<()> {
+    let views: Vec<ServiceView> = Client::new(coordinator)
+        .get_json("/api/v1/services")
+        .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
     // ServiceView is Serialize-only on the server; deserialize via Value.
     let header = ["NAME", "IMAGE", "MACHINE", "STATE", "RESTARTS"];
     let rows: Vec<Vec<String>> = views
@@ -115,8 +135,14 @@ pub async fn service_ls(coordinator: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn machine_ls(coordinator: &str) -> Result<()> {
-    let views: Vec<MachineView> = Client::new(coordinator).get_json("/api/v1/machines").await?;
+pub async fn machine_ls(coordinator: &str, json: bool) -> Result<()> {
+    let views: Vec<MachineView> = Client::new(coordinator)
+        .get_json("/api/v1/machines")
+        .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
     // MachineView is Serialize-only on the server; deserialize via Value.
     let header = ["NAME", "LABELS", "LAST HEARTBEAT", "SERVICES"];
     let rows: Vec<Vec<String>> = views
@@ -158,7 +184,11 @@ pub async fn machine_label(
     let body = serde_json::to_value(&LabelsRequest { add, remove })?;
     Client::check(
         client
-            .request(Method::POST, &format!("/api/v1/machines/{machine}/labels"), Some(&body))
+            .request(
+                Method::POST,
+                &format!("/api/v1/machines/{machine}/labels"),
+                Some(&body),
+            )
             .await?,
     )
     .await?;

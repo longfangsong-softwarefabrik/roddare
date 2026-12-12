@@ -88,17 +88,15 @@ echo "PASS: web1 on $m_web1, web2 on $m_web2"
 echo ""
 echo "=== Step 3: kill a container, check it is restarted ==="
 docker kill roddare-web1 >/dev/null
-# The Keeper first reports the exited phase, then restarts after back-off.
-# We must see both phases: wait for "restarting" first, then for "running"
-# with a non-zero restart count. Polling only for "running" can match the
-# brief window before the Coordinator learns about the exit.
+# Wait for the restart count to reach >= 1 while running. The "restarting"
+# phase may be missed entirely (heartbeats carry observed state every 3 s and
+# the back-off can be shorter than one heartbeat interval), so the restart
+# count is the only reliable signal.
 declare -i deadline=$((SECONDS + 60))
-saw_restarting=0
 while true; do
   line=$("$BIN" --coordinator "$COORD" service ls | awk -v n="web1" '$1==n') || true
-  [[ "$line" == *"restarting"* ]] && saw_restarting=1
   rc=$(echo "$line" | awk '{print $NF}')
-  if (( saw_restarting )) && [[ "$line" == *"running"* ]] && (( rc >= 1 )); then break; fi
+  if [[ "$line" == *"running"* ]] && (( rc >= 1 )); then break; fi
   if (( SECONDS >= deadline )); then
     echo "FAIL: web1 never restarted (last: ${line:-<missing>})" >&2; exit 1
   fi

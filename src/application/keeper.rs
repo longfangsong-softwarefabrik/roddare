@@ -2,10 +2,19 @@
 //! receive its assignment, and reconciles that assignment against the
 //! containers actually running on the Machine (ADR 0001, ADR 0002).
 //!
+//! This is the Keeper role's application service, symmetric with
+//! [`super::coordinator`]: it owns concurrency and talks to the outside world
+//! (Docker via bollard, the Coordinator over HTTP), while every decision lives
+//! in the domain — what differs between assignment and reality in
+//! [`crate::domain::reconcile`], when an exited Instance comes back in
+//! [`crate::domain::restart`].
+//!
 //! When the Coordinator is unreachable the Keeper changes nothing: running
 //! Instances keep running and keep being restarted as before (ADR 0003).
 
-use crate::types::*;
+use crate::domain::reconcile::{self, Decision};
+use crate::domain::restart::{RestartAction, RestartTracker};
+use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
 use anyhow::{Context, Result};
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum};
 use bollard::query_parameters::{
@@ -13,16 +22,13 @@ use bollard::query_parameters::{
     RemoveContainerOptions,
 };
 use futures_util::StreamExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
-/// Back-off cap for restarting an exited Instance (ADR 0002).
-const BACKOFF_CAP_SECS: u64 = 30;
-/// An Instance running this long continuously resets the back-off.
-const STABLE_RESET: Duration = Duration::from_secs(60);
 
 pub struct Config {
     pub machine: String,
@@ -33,14 +39,14 @@ pub struct Config {
 }
 
 #[derive(Default)]
-struct Shared {
+struct KeeperState {
     /// Services assigned by the Coordinator, from the last heartbeat.
     assigned: Vec<ServiceSpec>,
     /// What each Instance is doing right now; sent at the next heartbeat.
     instances: HashMap<String, InstanceReport>,
 }
 
-type SharedState = Arc<tokio::sync::Mutex<Shared>>;
+type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
 
 /// Runs forever: joins, then heartbeats and reconciles until the process dies.
 pub async fn run(cfg: Config) -> Result<()> {
@@ -67,7 +73,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         format_labels(&detected)
     );
 
-    let shared: SharedState = Arc::new(tokio::sync::Mutex::new(Shared::default()));
+    let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
 
     // Heartbeat task. It runs independently of reconciliation so a slow image
     // pull does not make the Machine look stale.
@@ -94,14 +100,19 @@ pub async fn run(cfg: Config) -> Result<()> {
     // containers that are actually ours. A Machine with zero assigned Services
     // legitimately has an empty assignment; the flag below distinguishes
     // "haven't heard yet" from "heard: run nothing".
-    let keeper = Keeper { docker, machine: cfg.machine };
+    let keeper = Keeper {
+        docker,
+        machine: cfg.machine,
+    };
     let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
     let mut first_heartbeat_done = false;
     loop {
         if !first_heartbeat_done {
-            if shared.lock().await.assigned.is_empty()
-                && shared.lock().await.instances.is_empty()
-            {
+            let heard = {
+                let state = shared.lock().await;
+                !state.assigned.is_empty() || !state.instances.is_empty()
+            };
+            if !heard {
                 // Could still be the initial state; check again next tick.
                 tokio::time::sleep(RECONCILE_INTERVAL).await;
                 continue;
@@ -119,14 +130,17 @@ async fn heartbeat_once(
     http: &reqwest::Client,
     cfg: &Config,
     detected: &BTreeMap<String, String>,
-    shared: &SharedState,
+    shared: &SharedKeeperState,
 ) {
     let reports = shared.lock().await.instances.values().cloned().collect();
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
     };
-    let url = format!("{}/api/v1/machines/{}/heartbeat", cfg.coordinator, cfg.machine);
+    let url = format!(
+        "{}/api/v1/machines/{}/heartbeat",
+        cfg.coordinator, cfg.machine
+    );
     match http.post(&url).json(&body).send().await {
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             // The Coordinator lost its state; re-join as the same Machine.
@@ -155,7 +169,10 @@ async fn join(
     }
     let resp = http
         .post(format!("{}/api/v1/join", cfg.coordinator))
-        .json(&JoinRequest { name: cfg.machine.clone(), labels })
+        .json(&JoinRequest {
+            name: cfg.machine.clone(),
+            labels,
+        })
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -176,6 +193,32 @@ fn format_labels(labels: &BTreeMap<String, String>) -> String {
         .join(",")
 }
 
+// ---- Heartbeat protocol (Keeper -> Coordinator) ---------------------------
+// The wire shapes between the two application services; they carry domain
+// types (ServiceSpec, InstanceReport) across the boundary.
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeartbeatRequest {
+    /// Labels detected from the Docker daemon (`os`, `arch`). Operator-set
+    /// labels are not sent here, so they survive across heartbeats.
+    pub labels: BTreeMap<String, String>,
+    pub instances: Vec<InstanceReport>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub name: String,
+    /// Detected and custom (`--label`) labels at join time.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    /// Every Service assigned to the Machine, in full (ADR 0001).
+    pub services: Vec<ServiceSpec>,
+}
+
 // ---- Reconciliation --------------------------------------------------------
 
 struct Keeper {
@@ -183,39 +226,15 @@ struct Keeper {
     machine: String,
 }
 
-/// Restart bookkeeping for one Service's Instance (ADR 0002).
-#[derive(Default)]
-struct RestartTracker {
-    /// Restarts performed in the current failure episode; resets after stable running.
-    attempts: u32,
-    /// What was last observed or done; `None` until first observation.
-    stage: Option<Stage>,
-}
-
-enum Stage {
-    /// Running since this instant; used for the stability reset.
-    Running(Instant),
-    /// Exited; waiting until this instant before restarting (back-off).
-    WaitingBackoff(Instant),
-    /// A start was issued; outcome unknown until the next observation.
-    Started,
-}
-
-/// 1 s, doubling, capped at 30 s. `attempts` counts restarts already performed.
-fn backoff_delay(attempts: u32) -> Duration {
-    let secs = 2u64.saturating_pow(attempts.min(16)).min(BACKOFF_CAP_SECS);
-    Duration::from_secs(secs.max(1))
-}
-
 impl Keeper {
+    /// One reconciliation pass (ADR 0002): ask the domain what differs between
+    /// assignment and reality, then execute those decisions against Docker.
     async fn reconcile(
         &self,
-        shared: &SharedState,
+        shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
         let assigned = shared.lock().await.assigned.clone();
-        let by_name: HashMap<&str, &ServiceSpec> =
-            assigned.iter().map(|s| (s.name.as_str(), s)).collect();
 
         // Only containers carrying this Machine's label are ever touched; a
         // restarted Keeper adopts them instead of recreating them (ADR 0003).
@@ -231,90 +250,72 @@ impl Keeper {
         };
         let containers = self.docker.list_containers(Some(opts)).await?;
 
-        let mut seen: HashSet<String> = HashSet::new();
+        // What we observe: each Service's container and the spec it was built
+        // from. Containers without a service label are not ours to judge.
+        let mut observed: BTreeMap<String, String> = BTreeMap::new();
         for c in &containers {
             let Some(labels) = &c.labels else { continue };
-            let Some(svc_name) = labels.get("roddare.service") else { continue };
-            if labels.get("roddare.machine").is_some_and(|m| m != &self.machine) {
+            let Some(svc_name) = labels.get("roddare.service") else {
+                continue;
+            };
+            if labels
+                .get("roddare.machine")
+                .is_some_and(|m| m != &self.machine)
+            {
+                continue;
+            }
+            observed.insert(
+                svc_name.clone(),
+                labels.get("roddare.spec").cloned().unwrap_or_default(),
+            );
+        }
+
+        // The decision (domain), then its execution.
+        let decisions = reconcile::decide(&assigned, &observed);
+        for c in &containers {
+            let Some(labels) = &c.labels else { continue };
+            let Some(svc_name) = labels.get("roddare.service") else {
+                continue;
+            };
+            if labels
+                .get("roddare.machine")
+                .is_some_and(|m| m != &self.machine)
+            {
                 continue;
             }
             let container_id = c.id.clone().context("container without id")?;
 
-            let Some(spec) = by_name.get(svc_name.as_str()) else {
-                // No longer assigned: remove the Instance.
-                eprintln!("roddare: removing Instance of '{svc_name}' from {}", self.machine);
-                self.remove_instance(&container_id).await?;
-                trackers.remove(svc_name);
-                continue;
-            };
-            seen.insert(svc_name.clone());
-
-            let spec = *spec; // by_name yields &&ServiceSpec
-            if labels.get("roddare.spec").map(String::as_str) != Some(spec.spec_json().as_str()) {
-                // The Service changed: replace the Instance (story 20).
-                eprintln!("roddare: replacing Instance of '{svc_name}' on {}", self.machine);
-                let _ = self.remove_instance(&container_id).await;
-                trackers.remove(svc_name);
-                self.create_instance(spec, shared, trackers).await?;
-                continue;
-            }
-
-            match c.state.as_ref() {
-                Some(ContainerSummaryStateEnum::RUNNING) => {
-                    let t = trackers.entry(svc_name.clone()).or_default();
-                    match &mut t.stage {
-                        Some(Stage::Running(since)) => {
-                            if since.elapsed() >= STABLE_RESET {
-                                t.attempts = 0;
-                            }
-                        }
-                        _ => t.stage = Some(Stage::Running(Instant::now())),
-                    }
-                    self.report(shared, svc_name, InstancePhase::Running, t.attempts, None).await;
+            match decisions.get(svc_name.as_str()) {
+                Some(Decision::Remove) => {
+                    // No longer assigned: remove the Instance.
+                    eprintln!(
+                        "roddare: removing Instance of '{svc_name}' from {}",
+                        self.machine
+                    );
+                    self.remove_instance(&container_id).await?;
+                    trackers.remove(svc_name);
                 }
-                Some(ContainerSummaryStateEnum::EXITED)
-                | Some(ContainerSummaryStateEnum::CREATED)
-                | Some(ContainerSummaryStateEnum::DEAD) => {
-                    let exit_code = if matches!(c.state.as_ref(), Some(ContainerSummaryStateEnum::EXITED)) {
-                        self.exit_code(&container_id).await
-                    } else {
-                        None
-                    };
-                    let t = trackers.entry(svc_name.clone()).or_default();
-                    let now = Instant::now();
-                    let mut restart_now = false;
-                    match &mut t.stage {
-                        Some(Stage::WaitingBackoff(until)) if now >= *until => {
-                            eprintln!(
-                                "roddare: restarting Instance of '{svc_name}' on {} (attempt {})",
-                                self.machine,
-                                t.attempts + 1
-                            );
-                            restart_now = true;
-                        }
-                        // A new failure (or a first sight of an exited container):
-                        // schedule the restart with back-off.
-                        _ => {
-                            let delay = backoff_delay(t.attempts);
-                            t.stage = Some(Stage::WaitingBackoff(now + delay));
-                        }
-                    }
-                    if restart_now {
-                        self.docker.start_container(&container_id, None).await?;
-                        t.attempts += 1;
-                        t.stage = Some(Stage::Started);
-                    }
-                    self.report(shared, svc_name, InstancePhase::Exited, t.attempts, exit_code)
-                        .await;
+                Some(Decision::Replace(spec)) => {
+                    // The Service changed: replace the Instance (story 20).
+                    eprintln!(
+                        "roddare: replacing Instance of '{svc_name}' on {}",
+                        self.machine
+                    );
+                    let _ = self.remove_instance(&container_id).await;
+                    trackers.remove(svc_name);
+                    self.create_instance(spec, shared, trackers).await?;
                 }
-                // paused / restarting / stopping: leave alone.
-                _ => {}
+                // Keep (or a container the domain did not judge): act on its state.
+                _ => {
+                    self.tend_running_instance(c, &container_id, svc_name, shared, trackers)
+                        .await?;
+                }
             }
         }
 
         // Assigned Services without an Instance: create one.
-        for (name, spec) in &by_name {
-            if !seen.contains(*name) {
+        for decision in decisions.values() {
+            if let Decision::Create(spec) = decision {
                 self.create_instance(spec, shared, trackers).await?;
             }
         }
@@ -324,7 +325,78 @@ impl Keeper {
             .lock()
             .await
             .instances
-            .retain(|name, _| by_name.contains_key(name.as_str()));
+            .retain(|name, _| observed.contains_key(name.as_str()));
+        Ok(())
+    }
+
+    /// Report and tend one Instance that matches its assignment: restart it if
+    /// the back-off allows (domain: [`RestartTracker`]), otherwise leave Docker
+    /// to it.
+    async fn tend_running_instance(
+        &self,
+        c: &bollard::models::ContainerSummary,
+        container_id: &str,
+        svc_name: &str,
+        shared: &SharedKeeperState,
+        trackers: &mut HashMap<String, RestartTracker>,
+    ) -> Result<()> {
+        match c.state.as_ref() {
+            Some(ContainerSummaryStateEnum::RUNNING) => {
+                let tracker = trackers.entry(svc_name.to_string()).or_default();
+                let action = tracker.observe_running(Instant::now());
+                if action == RestartAction::Stable {
+                    eprintln!(
+                        "roddare: Instance of '{svc_name}' on {} running stably; back-off reset",
+                        self.machine
+                    );
+                }
+                self.report(
+                    shared,
+                    svc_name,
+                    InstancePhase::Running,
+                    tracker.attempts(),
+                    None,
+                )
+                .await;
+            }
+            Some(ContainerSummaryStateEnum::EXITED)
+            | Some(ContainerSummaryStateEnum::CREATED)
+            | Some(ContainerSummaryStateEnum::DEAD) => {
+                let exit_code =
+                    if matches!(c.state.as_ref(), Some(ContainerSummaryStateEnum::EXITED)) {
+                        self.exit_code(container_id).await
+                    } else {
+                        None
+                    };
+                let tracker = trackers.entry(svc_name.to_string()).or_default();
+                let now = Instant::now();
+                match tracker.observe_exited(now) {
+                    RestartAction::Restart => {
+                        eprintln!(
+                            "roddare: restarting Instance of '{svc_name}' on {} (attempt {})",
+                            self.machine,
+                            tracker.attempts() + 1
+                        );
+                        self.docker.start_container(container_id, None).await?;
+                        tracker.record_restart();
+                    }
+                    RestartAction::WaitingBackoff { .. } => {}
+                    RestartAction::Stable | RestartAction::RunningUnstable => {
+                        unreachable!("observe_exited never reports running actions")
+                    }
+                }
+                self.report(
+                    shared,
+                    svc_name,
+                    InstancePhase::Exited,
+                    tracker.attempts(),
+                    exit_code,
+                )
+                .await;
+            }
+            // paused / restarting / stopping: leave alone.
+            _ => {}
+        }
         Ok(())
     }
 
@@ -332,13 +404,22 @@ impl Keeper {
     async fn create_instance(
         &self,
         spec: &ServiceSpec,
-        shared: &SharedState,
+        shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
         let no_options: Option<bollard::query_parameters::InspectImageOptions> = None;
-        if self.docker.inspect_image(&spec.image, no_options).await.is_err() {
-            self.report(shared, &spec.name, InstancePhase::Pulling, 0, None).await;
-            eprintln!("roddare: pulling image {} for '{}/{}'", spec.image, self.machine, spec.name);
+        if self
+            .docker
+            .inspect_image(&spec.image, no_options)
+            .await
+            .is_err()
+        {
+            self.report(shared, &spec.name, InstancePhase::Pulling, 0, None)
+                .await;
+            eprintln!(
+                "roddare: pulling image {} for '{}/{}'",
+                spec.image, self.machine, spec.name
+            );
             pull_image(&self.docker, &spec.image).await?;
         }
 
@@ -359,17 +440,23 @@ impl Keeper {
             ..Default::default()
         };
         let container_name = format!("roddare-{}", spec.name);
-        eprintln!("roddare: creating Instance '{}' on {}", spec.name, self.machine);
+        eprintln!(
+            "roddare: creating Instance '{}' on {}",
+            spec.name, self.machine
+        );
         self.docker
             .create_container(
-                Some(CreateContainerOptions { name: Some(container_name.clone()), ..Default::default() }),
+                Some(CreateContainerOptions {
+                    name: Some(container_name.clone()),
+                    ..Default::default()
+                }),
                 body,
             )
             .await?;
         self.docker.start_container(&container_name, None).await?;
 
-        let t = trackers.entry(spec.name.clone()).or_default();
-        t.stage = Some(Stage::Started);
+        let tracker = trackers.entry(spec.name.clone()).or_default();
+        tracker.record_created();
         Ok(())
     }
 
@@ -379,7 +466,10 @@ impl Keeper {
         self.docker
             .remove_container(
                 container_id,
-                Some(RemoveContainerOptions { force: true, ..Default::default() }),
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
             )
             .await?;
         Ok(())
@@ -396,7 +486,7 @@ impl Keeper {
 
     async fn report(
         &self,
-        shared: &SharedState,
+        shared: &SharedKeeperState,
         service: &str,
         phase: InstancePhase,
         restart_count: u32,
@@ -450,21 +540,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_doubles_and_caps() {
-        assert_eq!(backoff_delay(0), Duration::from_secs(1));
-        assert_eq!(backoff_delay(1), Duration::from_secs(2));
-        assert_eq!(backoff_delay(4), Duration::from_secs(16));
-        assert_eq!(backoff_delay(5), Duration::from_secs(30)); // 32 capped
-        assert_eq!(backoff_delay(100), Duration::from_secs(30));
-    }
-
-    #[test]
     fn image_refs_split_into_repo_and_tag() {
         assert_eq!(split_image_ref("nginx"), ("nginx".into(), None));
-        assert_eq!(split_image_ref("nginx:alpine"), ("nginx".into(), Some("alpine".into())));
+        assert_eq!(
+            split_image_ref("nginx:alpine"),
+            ("nginx".into(), Some("alpine".into()))
+        );
         assert_eq!(
             split_image_ref("registry.example.com:5000/team/app:v2"),
-            ("registry.example.com:5000/team/app".into(), Some("v2".into()))
+            (
+                "registry.example.com:5000/team/app".into(),
+                Some("v2".into())
+            )
         );
         assert_eq!(
             split_image_ref("localhost:5000/img"),
