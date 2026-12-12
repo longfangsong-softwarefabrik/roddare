@@ -8,6 +8,14 @@ A cluster manager for a handful of machines on one network, operated by a single
 A host that belongs to the cluster and can run **Instances**.
 _Avoid_: Node, host, server
 
+**Coordinator**:
+The part of the cluster that holds the **Desired state** and decides which **Machine** runs each **Service**; it runs no **Instances** itself, and **Instances** keep running while it is down.
+_Avoid_: Server, master, control plane, manager, managing part
+
+**Keeper**:
+The roddare process on each **Machine** that starts, restarts and stops that **Machine**'s **Instances** as the **Coordinator** assigns them.
+_Avoid_: Agent, daemon, worker, kubelet
+
 **Service**:
 The one unit an operator declares: something to run, its configuration, and how it should run.
 _Avoid_: Deployment, pod, app, workload
@@ -74,6 +82,9 @@ _Avoid_: Token, account, user, role
 
 ## Relationships
 
+- A cluster has exactly one **Coordinator**; every **Machine** has exactly one **Keeper**
+- A **Keeper** only acts on the **Instances** of its own **Machine**
+- A **Keeper** always contacts the **Coordinator**, never the other way round
 - A **Service** runs as exactly one **Instance**
 - An **Instance** runs on exactly one **Machine**
 - A **Service** is either a **Container Service** or a **Native Service**; apart from isolation and resource limits the two behave alike

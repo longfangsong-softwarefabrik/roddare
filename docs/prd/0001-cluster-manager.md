@@ -98,8 +98,8 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 49. As an operator, I want a **Service** that was moved to stay where it landed when the original **Machine** returns, so that it is not interrupted a second time.
 50. As an operator, I want leftover **Instances** on a returning **Machine** cleaned up, so that no **Service** keeps running twice.
 51. As an operator, I want **Instances** on a **Machine** that lost contact with the rest of the cluster to keep running, so that a management problem does not become a service outage.
-52. As an operator, I want running **Services** to keep running and serving while the managing part of the cluster is down, so that only changes and self-correction pause.
-53. As an operator, I want to rebuild a permanently lost managing part by setting it up again and resubmitting my exported files and **Secrets**, accepting that **Services** may restart once, so that total loss is recoverable without special backups.
+52. As an operator, I want running **Services** to keep running and serving while the **Coordinator** is down, so that only changes and self-correction pause.
+53. As an operator, I want to rebuild a permanently lost **Coordinator** by setting it up again and resubmitting my exported files and **Secrets**, accepting that **Services** may restart once, so that total loss is recoverable without special backups.
 
 ### Networking
 
@@ -164,7 +164,7 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - **Placement**: **Labels**, **Placement constraints**, architecture, operating system and declared resources are all respected; unplaceable **Services** wait with a reason and start when a **Machine** fits.
 - **Machine failure**: non-pinned **Services** are restarted elsewhere; **Pinned Services** wait; a returning **Machine**'s leftovers are cleaned up and nothing moves back.
 - **Lost contact**: **Instances** on an isolated **Machine** keep running; duplicates are resolved after contact is restored.
-- **Managing part down**: running **Services** keep serving, by name and through published ports; rebuilding from exported files restores the cluster.
+- **Coordinator down**: running **Services** keep serving, by name and through published ports; rebuilding from exported files restores the cluster.
 - **Volumes**: data survives restart, update and removal of its users; sharing pins every user to the same **Machine**; removal of the **Machine** is refused unless forced.
 - **Naming and ports**: name-based access works across **Machines** and after a move; a published port answers on every **Machine**; duplicate names and ports are rejected.
 - **Secrets**: values cannot be read back through any entry point; replacing one restarts exactly its referencing **Services**.
@@ -177,7 +177,7 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 
 ## Out of Scope
 
-- High availability of the managing part of the cluster.
+- High availability of the **Coordinator**.
 - More than one **Instance** per **Service**, and load spreading.
 - Updates without interruption.
 - Moving **Volume** data between **Machines**, replicated or shared storage.
@@ -197,6 +197,7 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 ## Further Notes
 
 - All requirements here are stated without phasing. How to split them into delivery stages is decided when implementation is planned.
+- The first runnable slice is scoped in `docs/poc/0001-minimal-cluster.md`.
 - The value of the product is measured as much by what an operator does not have to learn as by what it does. A proposed addition should be weighed against the number of concepts in `CONTEXT.md`.
 - Recovery is best-effort throughout. No requirement here promises a recovery time or continuous availability.
 - A **Service** may briefly run in two places when a **Machine** loses contact without stopping. This is acceptable for non-pinned **Services** and cannot happen to a **Pinned Service**, which never moves.
