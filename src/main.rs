@@ -7,6 +7,7 @@
 mod application;
 mod client;
 mod domain;
+mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -71,6 +72,23 @@ enum Cmd {
     Machine {
         #[command(subcommand)]
         cmd: MachineCmd,
+    },
+    /// Manage the local image store (runs on this Machine, no Coordinator).
+    Image {
+        #[command(subcommand)]
+        cmd: ImageCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCmd {
+    /// Pull an image into the local store and print its rootfs path.
+    Pull {
+        /// Image reference, e.g. docker.io/library/alpine:latest.
+        reference: String,
+        /// Store directory for pulled images.
+        #[arg(long, default_value = "/var/lib/roddare/images")]
+        store: PathBuf,
     },
 }
 
@@ -181,6 +199,13 @@ async fn main() -> Result<()> {
             MachineCmd::Label { machine, changes } => {
                 let (add, remove) = parse_label_changes(&changes)?;
                 client::machine_label(&cli.coordinator, &machine, add, remove).await
+            }
+        },
+        Cmd::Image { cmd } => match cmd {
+            ImageCmd::Pull { reference, store } => {
+                let rootfs = infra::image::pull(&reference, &store).await?;
+                println!("{}", rootfs.display());
+                Ok(())
             }
         },
     }

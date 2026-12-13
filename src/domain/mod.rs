@@ -12,6 +12,12 @@
 //! Everything here is pure domain logic; the application layer
 //! (`application/coordinator.rs`, `application/keeper.rs`) calls these
 //! functions, never the other way round.
+//!
+//! Layering: this project has three layers. `domain` holds rules and knows
+//! nothing about IO. `application` orchestrates use cases and serves HTTP.
+//! `infra` provides the mechanisms that make Container Services run (image
+//! pull, network setup, container execution — ADR 0005). Both application and
+//! domain sit above infra; infra never calls upward.
 
 pub mod model;
 pub mod reconcile;
