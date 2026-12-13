@@ -97,6 +97,7 @@ _Avoid_: Token, account, user, role
 - When a **Machine** fails, its non-pinned **Services** are started on other **Machines**, with no promised recovery time
 - A **Service** name is unique across the whole cluster and is the name other **Services** reach it by
 - Any **Service** can reach any other **Service**; **Stacks** do not isolate
+- A **Native Service** does not resolve other **Services** by name in the first implementation
 - A **Service** that no **Machine** can take stays declared and waits, showing why, until one can
 - A **Service** moved off a failed **Machine** stays where it landed when that **Machine** returns
 - A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act

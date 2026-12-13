@@ -24,7 +24,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 - A **Service** or **Task** is either container-based (**Container Service**) or a command run directly on the **Machine** (**Native Service**), so macOS-native software is managed the same way as containers.
 - The cluster picks the **Machine**, guided by **Labels**, **Placement constraints** and optional resource declarations, and moves non-pinned **Services** off a failed **Machine** on a best-effort basis.
 - Data is a named **Volume** on one **Machine**. Whatever uses it is bound to that **Machine**; data never moves.
-- **Services** reach each other by name across **Machines**, and a published port is reachable on every **Machine**.
+- **Services** reach each other by name across **Machines**. Reaching a **Service** from outside the cluster is the operator's concern, typically a proxy they deploy as an ordinary **Service**.
 - The **Desired state** lives in the cluster and can be changed through four equally capable entry points: **Stack** files, one-line commands, a web interface, and a programmatic interface. It can be exported as a file at any time.
 - Setting up is one command for the first **Machine** and one command for each additional **Machine**.
 
@@ -106,8 +106,8 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 54. As a **Service** author, I want to reach another **Service** by its name regardless of which **Machine** it runs on, so that configuration does not contain machine addresses.
 55. As a **Service** author, I want that name to keep working after the other **Service** moves to a different **Machine**, so that failover is invisible to callers.
 56. As an operator, I want every **Service** to be able to reach every other **Service**, so that there is no network policy to configure.
-57. As an operator, I want a **Service** to declare a published port that is reachable on every **Machine** in the cluster, so that outside clients do not need to know where it runs.
-58. As an operator, I want two **Services** claiming the same published port to be rejected on submission, so that conflicts surface immediately.
+57. ~~As an operator, I want a **Service** to declare a published port that is reachable on every **Machine** in the cluster, so that outside clients do not need to know where it runs.~~ *Removed 2026-12-13: reaching a Service from outside the cluster is the operator's concern; they deploy a proxy as an ordinary Service. roddare builds no forwarding component.*
+58. ~~As an operator, I want two **Services** claiming the same published port to be rejected on submission, so that conflicts surface immediately.~~ *Removed with story 57: there is no published-port declaration to conflict.*
 
 ### Secrets
 
@@ -164,9 +164,9 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - **Placement**: **Labels**, **Placement constraints**, architecture, operating system and declared resources are all respected; unplaceable **Services** wait with a reason and start when a **Machine** fits.
 - **Machine failure**: non-pinned **Services** are restarted elsewhere; **Pinned Services** wait; a returning **Machine**'s leftovers are cleaned up and nothing moves back.
 - **Lost contact**: **Instances** on an isolated **Machine** keep running; duplicates are resolved after contact is restored.
-- **Coordinator down**: running **Services** keep serving, by name and through published ports; rebuilding from exported files restores the cluster.
+- **Coordinator down**: running **Services** keep serving, by name; rebuilding from exported files restores the cluster.
 - **Volumes**: data survives restart, update and removal of its users; sharing pins every user to the same **Machine**; removal of the **Machine** is refused unless forced.
-- **Naming and ports**: name-based access works across **Machines** and after a move; a published port answers on every **Machine**; duplicate names and ports are rejected.
+- **Naming**: name-based access works across **Machines** and after a move; duplicate names are rejected.
 - **Secrets**: values cannot be read back through any entry point; replacing one restarts exactly its referencing **Services**.
 - **Tasks**: manual and scheduled starts; no overlap; no make-up of missed starts; retry count honoured; a **Machine** failure mid-**Run** yields a failed **Run**; **Run** history and logs are retained.
 - **Native Services**: every behaviour above except isolation and resource enforcement, on both Linux and macOS **Machines**; **Container Services** are never placed on macOS **Machines**.
