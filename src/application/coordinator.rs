@@ -20,7 +20,7 @@
 
 use super::keeper::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
-use crate::domain::{InstanceReport, LabelConstraint, ServiceSpec};
+use crate::domain::{DnsEntry, InstanceReport, LabelConstraint, ServiceSpec};
 use anyhow::Result;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -73,24 +73,26 @@ impl CoordinatorAppService {
     }
 
     /// Record what a Machine's Keeper reports and hand back its full
-    /// assignment (ADR 0001). Returns `None` if the Machine has not joined.
+    /// assignment plus the cluster-wide DNS mapping (ADR 0001).
+    /// Returns `None` if the Machine has not joined.
     pub async fn handle_heartbeat(
         &self,
         name: String,
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
-    ) -> Result<Option<Vec<ServiceSpec>>> {
+        ip: Option<String>,
+    ) -> Result<Option<(Vec<ServiceSpec>, Vec<DnsEntry>)>> {
         let mut desired = self.desired.lock().await;
         if !desired.merge_detected_labels(&name, labels) {
             return Ok(None);
         }
         let services = desired.services_assigned_to(&name);
-        drop(desired);
 
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
-        observed.record_heartbeat(name, instances, now);
-        Ok(Some(services))
+        observed.record_heartbeat(name, instances, ip, now);
+        let dns_entries = observed.dns_entries(&desired);
+        Ok(Some((services, dns_entries)))
     }
 
     /// Add or remove operator-set labels on a Machine (domain:
@@ -359,17 +361,21 @@ async fn join(
     Ok(StatusCode::OK)
 }
 
-/// Reports the Machine's Instances and receives its full assignment (ADR 0001).
+/// Reports the Machine's Instances and receives its full assignment plus DNS
+/// entries (ADR 0001).
 async fn handle_heartbeat(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
-    let services = match c.handle_heartbeat(name, req.labels, req.instances).await? {
-        Some(services) => services,
+    let result = match c.handle_heartbeat(name, req.labels, req.instances, req.ip).await? {
+        Some(r) => r,
         None => return Err(ApiError::not_found("Machine has not joined")),
     };
-    Ok(Json(HeartbeatResponse { services }))
+    Ok(Json(HeartbeatResponse {
+        services: result.0,
+        dns_entries: result.1,
+    }))
 }
 
 /// Add or remove operator-set labels. `os` and `arch` are detected from the

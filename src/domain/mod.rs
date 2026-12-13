@@ -19,7 +19,7 @@ pub mod restart;
 pub mod state;
 
 pub use model::{
-    InstancePhase, InstanceReport, LabelConstraint, MachineRecord, Service, ServiceSpec,
+    DnsEntry, InstancePhase, InstanceReport, LabelConstraint, MachineRecord, Service, ServiceSpec,
 };
 
 pub use state::{

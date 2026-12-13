@@ -14,7 +14,7 @@
 
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
-use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
+use crate::domain::{DnsEntry, InstancePhase, InstanceReport, ServiceSpec};
 use anyhow::{Context, Result};
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum};
 use bollard::query_parameters::{
@@ -44,6 +44,8 @@ struct KeeperState {
     assigned: Vec<ServiceSpec>,
     /// What each Instance is doing right now; sent at the next heartbeat.
     instances: HashMap<String, InstanceReport>,
+    /// The cluster-wide DNS mapping received from the Coordinator.
+    dns_entries: Vec<DnsEntry>,
 }
 
 type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
@@ -66,11 +68,22 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let http = reqwest::Client::new();
     join(&http, &cfg, &detected).await?;
+
+    // Detect this Machine's IP address so the Coordinator can map Services to
+    // reachable addresses. We connect a UDP socket to a non-routable address
+    // to learn which local interface the network stack would use; no packet is
+    // actually sent.
+    let local_ip = detect_local_ip().await.unwrap_or_else(|| {
+        eprintln!("roddare: WARNING: could not detect local IP; DNS entries will be empty");
+        String::from("127.0.0.1")
+    });
+
     eprintln!(
-        "roddare: Keeper for Machine '{}' joined {} (labels: {})",
+        "roddare: Keeper for Machine '{}' joined {} (labels: {}, ip: {})",
         cfg.machine,
         cfg.coordinator,
-        format_labels(&detected)
+        format_labels(&detected),
+        local_ip
     );
 
     let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
@@ -86,9 +99,10 @@ pub async fn run(cfg: Config) -> Result<()> {
         };
         let detected = detected.clone();
         let shared = shared.clone();
+        let local_ip = local_ip.clone();
         tokio::spawn(async move {
             loop {
-                heartbeat_once(&http, &cfg, &detected, &shared).await;
+                heartbeat_once(&http, &cfg, &detected, &shared, &local_ip).await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
         });
@@ -131,11 +145,13 @@ async fn heartbeat_once(
     cfg: &Config,
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
+    local_ip: &str,
 ) {
     let reports = shared.lock().await.instances.values().cloned().collect();
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
+        ip: Some(local_ip.to_string()),
     };
     let url = format!(
         "{}/api/v1/machines/{}/heartbeat",
@@ -147,7 +163,11 @@ async fn heartbeat_once(
             let _ = join(http, cfg, detected).await;
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
-            Ok(HeartbeatResponse { services }) => shared.lock().await.assigned = services,
+            Ok(HeartbeatResponse { services, dns_entries }) => {
+                let mut state = shared.lock().await;
+                state.assigned = services;
+                state.dns_entries = dns_entries;
+            }
             Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
         },
         Ok(resp) => eprintln!("roddare: heartbeat rejected: HTTP {}", resp.status()),
@@ -203,6 +223,9 @@ pub struct HeartbeatRequest {
     /// labels are not sent here, so they survive across heartbeats.
     pub labels: BTreeMap<String, String>,
     pub instances: Vec<InstanceReport>,
+    /// This Machine's IP address as seen by the Coordinator.
+    #[serde(default)]
+    pub ip: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -217,6 +240,11 @@ pub struct JoinRequest {
 pub struct HeartbeatResponse {
     /// Every Service assigned to the Machine, in full (ADR 0001).
     pub services: Vec<ServiceSpec>,
+    /// The cluster-wide DNS mapping: every running Service → its Machine's IP.
+    /// Sent in full on every heartbeat so a missed response is
+    /// harmless.
+    #[serde(default)]
+    pub dns_entries: Vec<DnsEntry>,
 }
 
 // ---- Reconciliation --------------------------------------------------------
@@ -533,6 +561,17 @@ fn split_image_ref(image: &str) -> (String, Option<String>) {
         }
         _ => (image.to_string(), None),
     }
+}
+
+// ---- Local IP detection ----------------------------------------------------
+
+/// Detect this Machine's primary outbound IP by connecting a UDP socket to a
+/// non-routable address. No packet is sent; the OS picks the source interface.
+async fn detect_local_ip() -> Option<String> {
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    socket.connect("8.8.8.8:80").await.ok()?;
+    let addr = socket.local_addr().ok()?;
+    Some(addr.ip().to_string())
 }
 
 #[cfg(test)]

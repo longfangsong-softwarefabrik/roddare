@@ -58,6 +58,15 @@ pub struct MachineRecord {
     pub labels: BTreeMap<String, String>,
 }
 
+/// One DNS entry: a Service name mapped to the IP of its Machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsEntry {
+    /// The Service name (without the `.roddare` suffix).
+    pub name: String,
+    /// The Machine's IP address as a dotted-quad string.
+    pub ip: String,
+}
+
 /// What an Instance is doing right now, as seen by its Keeper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

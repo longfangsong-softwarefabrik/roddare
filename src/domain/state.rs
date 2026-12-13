@@ -3,7 +3,7 @@
 //!
 //! Pure domain logic — no HTTP, no axum.
 
-use crate::domain::{InstancePhase, InstanceReport, MachineRecord, Service, ServiceSpec};
+use crate::domain::{DnsEntry, InstancePhase, InstanceReport, MachineRecord, Service, ServiceSpec};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -240,14 +240,18 @@ pub struct ObservedState {
 struct MachineObservation {
     last_heartbeat: Option<SystemTime>,
     instances: HashMap<String, InstanceReport>,
+    /// The Machine's IP address as reported by its Keeper.
+    ip: Option<String>,
 }
 
 impl ObservedState {
-    /// Record one heartbeat: when it arrived and what the Instances are doing.
+    /// Record one heartbeat: when it arrived, what the Instances are doing,
+    /// and the Machine's IP address.
     pub fn record_heartbeat(
         &mut self,
         machine: String,
         instances: Vec<InstanceReport>,
+        ip: Option<String>,
         now: SystemTime,
     ) {
         let observation = self.machines.entry(machine).or_default();
@@ -256,6 +260,9 @@ impl ObservedState {
             .into_iter()
             .map(|r| (r.service.clone(), r))
             .collect();
+        if ip.is_some() {
+            observation.ip = ip;
+        }
     }
 
     pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
@@ -267,6 +274,32 @@ impl ObservedState {
         static EMPTY: std::sync::LazyLock<HashMap<String, InstanceReport>> =
             std::sync::LazyLock::new(HashMap::new);
         self.machines.get(machine).map_or(&EMPTY, |o| &o.instances)
+    }
+
+    /// Generate the full cluster-wide DNS mapping: every Service that is
+    /// assigned to a Machine whose Keeper has reported an IP and whose
+    /// Instance is Running. Returns entries sorted by name for determinism.
+    pub fn dns_entries(&self, desired: &DesiredState) -> Vec<DnsEntry> {
+        let mut entries: Vec<DnsEntry> = desired
+            .services
+            .values()
+            .filter_map(|svc| {
+                let machine_name = svc.machine.as_deref()?;
+                let obs = self.machines.get(machine_name)?;
+                let ip = obs.ip.as_deref()?;
+                // Only resolve services whose Instance is actually running.
+                let report = obs.instances.get(&svc.spec.name)?;
+                if report.phase != InstancePhase::Running {
+                    return None;
+                }
+                Some(DnsEntry {
+                    name: svc.spec.name.clone(),
+                    ip: ip.to_string(),
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries
     }
 }
 
@@ -820,6 +853,7 @@ mod tests {
                 restart_count: 2,
                 last_exit_code: None,
             }],
+            None,
             SystemTime::now(),
         );
         assert_eq!(
@@ -844,7 +878,7 @@ mod tests {
         // Never heard from: stale.
         assert!(DesiredState::default().machine_is_stale("m1", &observed, now));
 
-        observed.record_heartbeat("m1".into(), vec![], now);
+        observed.record_heartbeat("m1".into(), vec![], None, now);
         assert!(!DesiredState::default().machine_is_stale("m1", &observed, now));
         assert_eq!(
             DesiredState::default().heartbeat_age_secs("m1", &observed, now),
@@ -853,11 +887,72 @@ mod tests {
 
         // Older than the threshold: stale.
         let old = now - Duration::from_secs(11);
-        observed.record_heartbeat("m1".into(), vec![], old);
+        observed.record_heartbeat("m1".into(), vec![], None, old);
         assert!(DesiredState::default().machine_is_stale("m1", &observed, now));
         assert_eq!(
             DesiredState::default().heartbeat_age_secs("m1", &observed, now),
             Some(11)
         );
+    }
+
+    #[test]
+    fn dns_entries_include_only_running_services_with_known_ips() {
+        let mut state = state_with_machines(&["m1", "m2"]);
+        state.create_service(spec("web")).unwrap();
+        state.create_service(spec("api")).unwrap();
+        place_unassigned_services(&mut state);
+        // web -> m1, api -> m2 (least loaded)
+
+        let mut observed = ObservedState::default();
+        let now = SystemTime::now();
+
+        // m1 reports IP and a running instance (api landed on m1 by name order).
+        observed.record_heartbeat(
+            "m1".into(),
+            vec![InstanceReport {
+                service: "api".into(),
+                phase: InstancePhase::Running,
+                restart_count: 0,
+                last_exit_code: None,
+            }],
+            Some("10.0.0.1".into()),
+            now,
+        );
+        // m2 reports IP but its instance is not running yet.
+        observed.record_heartbeat(
+            "m2".into(),
+            vec![InstanceReport {
+                service: "web".into(),
+                phase: InstancePhase::Pulling,
+                restart_count: 0,
+                last_exit_code: None,
+            }],
+            Some("10.0.0.2".into()),
+            now,
+        );
+
+        let entries = observed.dns_entries(&state);
+        // Only api is running; web is still pulling.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "api");
+        assert_eq!(entries[0].ip, "10.0.0.1");
+
+        // Now m2's instance starts running.
+        observed.record_heartbeat(
+            "m2".into(),
+            vec![InstanceReport {
+                service: "web".into(),
+                phase: InstancePhase::Running,
+                restart_count: 0,
+                last_exit_code: None,
+            }],
+            Some("10.0.0.2".into()),
+            now,
+        );
+        let entries = observed.dns_entries(&state);
+        assert_eq!(entries.len(), 2);
+        // Sorted by name.
+        assert_eq!(entries[0].name, "api");
+        assert_eq!(entries[1].name, "web");
     }
 }
