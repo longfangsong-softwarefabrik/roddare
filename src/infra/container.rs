@@ -131,13 +131,6 @@ pub fn remove(service: &str) -> Result<()> {
     Ok(())
 }
 
-/// Restart one Instance: runc has no in-place restart, so this is remove +
-/// create. Provided as one entry point so the caller's intent is explicit.
-pub fn restart(spec: &ContainerSpec<'_>) -> Result<()> {
-    remove(spec.service)?;
-    create_and_start(spec)
-}
-
 // ---- internals -------------------------------------------------------------
 
 fn bundle_dir(service: &str) -> PathBuf {

@@ -6,10 +6,8 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
-bollard = "0.22.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 flate2 = "1.0"
-futures-util = "0.3.34"
 hex = "0.4.3"
 oci-distribution = { version = "0.11", default-features = false, features = ["rustls-tls"] }
 reqwest = { version = "0.13.5", features = ["json"] }

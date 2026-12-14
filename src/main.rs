@@ -216,9 +216,11 @@ async fn main() -> Result<()> {
                 machine: name,
                 coordinator: normalize_url(&coordinator_addr),
                 labels: parse_key_values(&labels)?,
+                state_dir: default_state_dir(),
             };
             // SIGTERM/SIGINT shut the Keeper down cleanly; its Instances keep
-            // running (ADR 0003) and a restarted Keeper adopts them by label.
+            // running (ADR 0003) and a restarted Keeper adopts them from its
+            // state dir.
             let keeper = application::keeper::run(cfg);
             tokio::select! {
                 res = keeper => res,
@@ -356,9 +358,10 @@ async fn cmd_init(
         machine: name,
         coordinator: keeper_url,
         labels,
+        state_dir: default_state_dir(),
     });
     // SIGTERM/SIGINT shut the process down cleanly. Instances keep running
-    // (ADR 0003); a restarted Coordinator adopts them by label.
+    // (ADR 0003); a restarted Coordinator adopts them from its state dir.
     tokio::select! {
         res = server => res,
         res = keeper => res,
@@ -382,6 +385,14 @@ async fn shutdown_signal() {
         tokio::signal::ctrl_c().await.expect("listen for Ctrl-C");
     }
     eprintln!("roddare: shutting down on signal; Instances keep running");
+}
+
+/// Where this Machine keeps roddare's local state (image store, per-Instance
+/// records). Overridable with `RODDARE_STATE_DIR` for tests and unusual layouts.
+fn default_state_dir() -> PathBuf {
+    std::env::var("RODDARE_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/roddare"))
 }
 
 fn normalize_url(addr: &str) -> String {
