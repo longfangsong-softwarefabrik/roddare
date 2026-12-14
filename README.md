@@ -10,7 +10,7 @@ See `CONTEXT.md` for the domain language and `docs/` for the PRD, ADRs and PoC s
 cargo build --release
 ```
 
-The result is a single binary, `target/release/roddare`. It runs on Linux and macOS and needs access to a Docker daemon (for Container Services). If the socket is not at the default path, set `DOCKER_HOST` as the Docker CLI does.
+The result is a single binary, `target/release/roddare`. Container Services run through [runc](https://github.com/opencontainers/runc), so Linux Machines need it installed and the Keeper needs root (it creates network namespaces, bridges and routes). macOS Machines run Native Services only.
 
 ## Trying it out
 
@@ -39,5 +39,5 @@ The command line is only a client of the Coordinator's HTTP/JSON API, so everyth
 
 ## Testing
 
-- Unit tests (no Docker): `cargo test`
-- End-to-end script against a real Docker daemon: `scripts/e2e.sh` (run by hand, kept out of CI)
+- Unit tests: `cargo test`
+- End-to-end verification runs against real Machines by hand; see the ADRs in `docs/adr/` for what each change was validated against.
