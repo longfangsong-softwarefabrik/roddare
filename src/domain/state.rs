@@ -270,7 +270,7 @@ struct MachineObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingPeer {
     /// The peer's subnet index; its Instances live on `10.<index>.0/24`.
-    pub index: u8,
+    pub subnet_index: u8,
     /// The peer's LAN IP, the next hop for that subnet.
     pub lan_ip: String,
 }
@@ -318,12 +318,12 @@ impl ObservedState {
                     return None;
                 }
                 Some(RoutingPeer {
-                    index: m.subnet_index?,
+                    subnet_index: m.subnet_index?,
                     lan_ip: self.lan_ip_of(&m.name)?.to_string(),
                 })
             })
             .collect();
-        peers.sort_by_key(|p| p.index);
+        peers.sort_by_key(|p| p.subnet_index);
         peers
     }
 
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(
             observed.routing_peers(&desired, "m1"),
             vec![RoutingPeer {
-                index: 2,
+                subnet_index: 2,
                 lan_ip: "192.168.1.11".into(),
             }]
         );
@@ -1104,11 +1104,11 @@ mod tests {
             observed.routing_peers(&desired, "m3"),
             vec![
                 RoutingPeer {
-                    index: 1,
+                    subnet_index: 1,
                     lan_ip: "192.168.1.10".into(),
                 },
                 RoutingPeer {
-                    index: 2,
+                    subnet_index: 2,
                     lan_ip: "192.168.1.11".into(),
                 },
             ]

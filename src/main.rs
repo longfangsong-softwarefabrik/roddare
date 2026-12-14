@@ -102,12 +102,12 @@ enum ContainerCmd {
         rootfs: PathBuf,
         /// Network namespace path, e.g. /run/netns/roddare-web.
         #[arg(long)]
-        netns: PathBuf,
+        netns_path: PathBuf,
         /// DNS server address for the container's resolv.conf.
         #[arg(long, default_value = "10.200.0.1")]
-        dns: String,
+        dns_server: String,
         /// Command to run, after `--`.
-        #[arg(last = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// Observe one container's state (running / exited / missing).
@@ -134,7 +134,7 @@ enum NetworkCmd {
     BridgeUp {
         /// This Machine's subnet index; its Instances live on 10.<index>.0/24.
         #[arg(long)]
-        subnet: u8,
+        subnet_index: u8,
     },
     /// Allocate a namespace + address for one Service and print them as JSON.
     InstanceUp {
@@ -142,16 +142,16 @@ enum NetworkCmd {
         service: String,
         /// This Machine's subnet index.
         #[arg(long)]
-        subnet: u8,
+        subnet_index: u8,
         /// State directory holding allocation records.
         #[arg(long, default_value = "/var/lib/roddare")]
-        state: PathBuf,
+        state_dir: PathBuf,
     },
     /// Tear down one Instance's network and free its address.
     InstanceDown {
         service: String,
         #[arg(long, default_value = "/var/lib/roddare")]
-        state: PathBuf,
+        state_dir: PathBuf,
     },
 }
 
@@ -174,7 +174,7 @@ enum ServiceCmd {
         #[arg(long = "constraint")]
         constraints: Vec<String>,
         /// Command for the container, after `--`.
-        #[arg(last = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// List Services.
@@ -274,22 +274,22 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Network { cmd } => match cmd {
-            NetworkCmd::BridgeUp { subnet } => {
-                infra::network::ensure_bridge(subnet)?;
+            NetworkCmd::BridgeUp { subnet_index } => {
+                infra::network::ensure_bridge(subnet_index)?;
                 println!(
                     "bridge {} up ({})",
                     infra::network::BRIDGE_NAME,
-                    infra::network::gateway_for(subnet)
+                    infra::network::gateway_for(subnet_index)
                 );
                 Ok(())
             }
-            NetworkCmd::InstanceUp { service, subnet, state } => {
-                let net = infra::network::setup_instance(&service, &state, subnet)?;
+            NetworkCmd::InstanceUp { service, subnet_index, state_dir } => {
+                let net = infra::network::setup_instance(&service, &state_dir, subnet_index)?;
                 println!("{}", serde_json::to_string(&net)?);
                 Ok(())
             }
-            NetworkCmd::InstanceDown { service, state } => {
-                infra::network::teardown_instance(&service, &state)?;
+            NetworkCmd::InstanceDown { service, state_dir } => {
+                infra::network::teardown_instance(&service, &state_dir)?;
                 println!("instance '{service}' network removed");
                 Ok(())
             }
@@ -298,8 +298,8 @@ async fn main() -> Result<()> {
             ContainerCmd::Run {
                 service,
                 rootfs,
-                netns,
-                dns,
+                netns_path,
+                dns_server,
                 command,
             } => {
                 let spec = infra::container::ContainerSpec {
@@ -307,8 +307,8 @@ async fn main() -> Result<()> {
                     rootfs: &rootfs,
                     command: if command.is_empty() { None } else { Some(&command) },
                     env: &[],
-                    netns_path: &netns,
-                    dns_server: &dns,
+                    netns_path: &netns_path,
+                    dns_server: &dns_server,
                 };
                 infra::container::create_and_start(&spec)?;
                 println!("{:?}", infra::container::observe(&service)?);

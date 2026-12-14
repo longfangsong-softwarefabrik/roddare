@@ -118,7 +118,7 @@ pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
 /// reorder anything. Peers are excluded first because iptables walks rules in
 /// order and the general MASQUERADE would otherwise swallow cluster traffic.
 pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Result<()> {
-    let mine = subnet_cidr(subnet_index);
+    let own_cidr = subnet_cidr(subnet_index);
 
     // Drop any previous rule for our subnet so re-adding cannot duplicate it.
     let _ = Command::new("iptables")
@@ -128,7 +128,7 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
             "-D",
             "POSTROUTING",
             "-s",
-            &mine,
+            &own_cidr,
             "-j",
             "MASQUERADE",
         ])
@@ -137,7 +137,7 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
     // Exclusions go in first (-I puts them at the top of POSTROUTING), so by the
     // time the MASQUERADE rule is appended they are already ahead of it.
     for peer in peers {
-        if peer.index == subnet_index {
+        if peer.subnet_index == subnet_index {
             continue;
         }
         let _ = Command::new("iptables")
@@ -147,7 +147,7 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
                 "-I",
                 "POSTROUTING",
                 "-d",
-                &subnet_cidr(peer.index),
+                &subnet_cidr(peer.subnet_index),
                 "-j",
                 "ACCEPT",
             ])
@@ -161,7 +161,7 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
             "-A",
             "POSTROUTING",
             "-s",
-            &mine,
+            &own_cidr,
             "-j",
             "MASQUERADE",
         ])
@@ -182,7 +182,7 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
 /// route (a peer whose LAN IP changed via DHCP keeps working once this runs).
 /// Idempotent: an already-correct route is left alone.
 pub fn ensure_route(peer: &crate::domain::RoutingPeer) -> Result<()> {
-    let dest = subnet_cidr(peer.index);
+    let dest = subnet_cidr(peer.subnet_index);
     if let Ok(out) = Command::new("ip")
         .args(["route", "get", &dest])
         .output()
