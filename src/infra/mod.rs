@@ -18,5 +18,6 @@
 //! (`application::keeper`), so no port/adapter traits are introduced yet; they
 //! can be extracted when a second consumer appears.
 
+pub mod container;
 pub mod image;
 pub mod network;
