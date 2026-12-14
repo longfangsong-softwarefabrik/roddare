@@ -14,7 +14,7 @@
 
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
-use crate::domain::{DnsEntry, InstancePhase, InstanceReport, ServiceSpec};
+use crate::domain::{DnsEntry, InstancePhase, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,19 @@ struct KeeperState {
     instances: HashMap<String, InstanceReport>,
     /// The cluster-wide DNS mapping received from the Coordinator.
     dns_entries: Vec<DnsEntry>,
+    /// This Machine's subnet index and the peers to route to, both learned from
+    /// the first heartbeat response (ADR 0006). `None` until one arrives: before
+    /// that the Keeper does not know which subnet its Instances belong on.
+    network: Option<MachineNetwork>,
+}
+
+/// The networking facts a Keeper learns from the Coordinator rather than
+/// discovering locally: which slice of the cluster subnet space is ours, and
+/// which Machines' slices are reachable through which LAN addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineNetwork {
+    subnet_index: u8,
+    peers: Vec<RoutingPeer>,
 }
 
 type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
@@ -113,13 +126,16 @@ pub async fn run(cfg: Config) -> Result<()> {
         machine: cfg.machine.clone(),
         state_dir: cfg.state_dir.clone(),
     };
-    // The bridge and NAT rules are host-global; bring them up once at start so
-    // the first Instance never races a missing gateway. Idempotent, so a
-    // Keeper restart re-applies them harmlessly (and self-heals an operator's
-    // accidental flush).
-    network::ensure_bridge().context("bringing up the Machine bridge")?;
+    // The bridge cannot come up before the first heartbeat: the Coordinator is
+    // what assigns this Machine its subnet index (ADR 0006). Reconciliation
+    // applies the network as soon as that arrives, and again whenever the peer
+    // list changes.
     let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
     let mut first_heartbeat_done = false;
+    // What the host's routing table and NAT rules were last built from. Reconcile
+    // only touches them when this differs from what the Coordinator now says, so
+    // a steady cluster runs no iptables commands at all.
+    let mut applied_network: Option<MachineNetwork> = None;
     loop {
         if !first_heartbeat_done {
             let heard = {
@@ -132,6 +148,12 @@ pub async fn run(cfg: Config) -> Result<()> {
                 continue;
             }
             first_heartbeat_done = true;
+        }
+        if let Err(e) = keeper
+            .apply_network(&shared, &mut applied_network)
+            .await
+        {
+            eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
         }
         if let Err(e) = keeper.reconcile(&shared, &mut trackers).await {
             eprintln!("roddare: reconcile error on {}: {e:#}", keeper.machine);
@@ -163,10 +185,24 @@ async fn heartbeat_once(
             let _ = join(http, cfg, detected).await;
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
-            Ok(HeartbeatResponse { services, dns_entries }) => {
+            Ok(HeartbeatResponse {
+                services,
+                dns_entries,
+                subnet_index,
+                peers,
+            }) => {
                 let mut state = shared.lock().await;
                 state.assigned = services;
                 state.dns_entries = dns_entries;
+                // The subnet index arrives with every heartbeat but is assigned
+                // once at join, so this only ever fills in the first time; the
+                // peer list does change as Machines join and report IPs.
+                if let Some(index) = subnet_index {
+                    state.network = Some(MachineNetwork {
+                        subnet_index: index,
+                        peers,
+                    });
+                }
             }
             Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
         },
@@ -240,11 +276,20 @@ pub struct JoinRequest {
 pub struct HeartbeatResponse {
     /// Every Service assigned to the Machine, in full (ADR 0001).
     pub services: Vec<ServiceSpec>,
-    /// The cluster-wide DNS mapping: every running Service → its Machine's IP.
-    /// Sent in full on every heartbeat so a missed response is
+    /// The cluster-wide DNS mapping: every running Service → its Instance's
+    /// bridge IP. Sent in full on every heartbeat so a missed response is
     /// harmless.
     #[serde(default)]
     pub dns_entries: Vec<DnsEntry>,
+    /// This Machine's subnet index, assigned when it joined (ADR 0006). Absent
+    /// only if the Coordinator could not hand out one.
+    #[serde(default)]
+    pub subnet_index: Option<u8>,
+    /// The other Machines whose subnets must be routed to, and the LAN address
+    /// each is reached through. Sent in full so a Machine that joins or changes
+    /// its LAN IP is picked up without any push from the Coordinator.
+    #[serde(default)]
+    pub peers: Vec<RoutingPeer>,
 }
 
 // ---- Reconciliation --------------------------------------------------------
@@ -255,6 +300,52 @@ struct Keeper {
 }
 
 impl Keeper {
+    /// Bring the host's networking in line with what the Coordinator reports:
+    /// this Machine's bridge on its assigned subnet, a route to every peer's
+    /// subnet, and NAT that leaves cluster traffic alone (ADR 0006).
+    ///
+    /// Runs before reconciliation so an Instance is never created onto a bridge
+    /// that does not exist yet or a route that is missing. Does nothing until the
+    /// first heartbeat has supplied a subnet index — the Coordinator, not the
+    /// Machine, decides which slice of the subnet space is ours.
+    async fn apply_network(
+        &self,
+        shared: &SharedKeeperState,
+        applied: &mut Option<MachineNetwork>,
+    ) -> Result<()> {
+        let current = shared.lock().await.network.clone();
+        let Some(network) = current else {
+            return Ok(());
+        };
+        if applied.as_ref() == Some(&network) {
+            return Ok(());
+        }
+
+        network::ensure_bridge(network.subnet_index)
+            .with_context(|| format!("bringing up bridge on subnet {}", network.subnet_index))?;
+        for peer in &network.peers {
+            network::ensure_route(peer).with_context(|| {
+                format!(
+                    "routing {} via {}",
+                    network::subnet_cidr(peer.index),
+                    peer.lan_ip
+                )
+            })?;
+        }
+        network::ensure_nat(network.subnet_index, &network.peers).with_context(|| {
+            format!("configuring NAT for subnet {}", network.subnet_index)
+        })?;
+
+        eprintln!(
+            "roddare: {} networking applied (subnet {}, {} peer(s))",
+            self.machine,
+            network.subnet_index,
+            network.peers.len()
+        );
+        *applied = Some(network);
+        Ok(())
+    }
+
     /// One reconciliation pass (ADR 0002): ask the domain what differs between
     /// assignment and reality, then execute those decisions against runc.
     async fn reconcile(
@@ -428,6 +519,19 @@ impl Keeper {
         Ok(())
     }
 
+    /// This Machine's subnet index, as the Coordinator assigned it. `Err` until
+    /// the first heartbeat response arrives: the index is not discoverable
+    /// locally, so nothing may be wired up before then (ADR 0006).
+    async fn subnet_index(&self, shared: &SharedKeeperState) -> Result<u8> {
+        shared
+            .lock()
+            .await
+            .network
+            .as_ref()
+            .map(|n| n.subnet_index)
+            .context("no subnet index from the Coordinator yet")
+    }
+
     /// The assigned spec for one Service, if the last heartbeat still assigns it.
     async fn assigned_spec(
         &self,
@@ -469,10 +573,16 @@ impl Keeper {
         );
         let rootfs = crate::infra::image::pull(&spec.image, &store).await?;
 
-        // Network namespace + address. Reused across restarts of the same
-        // Service (network.rs keeps allocations stable), so DNS entries do not
-        // flap when an Instance is rebuilt.
-        let net = network::setup_instance(&spec.name, &self.state_dir)?;
+        // Network namespace + address on this Machine's subnet. Reused across
+        // restarts of the same Service (network.rs keeps allocations stable), so
+        // DNS entries do not flap when an Instance is rebuilt.
+        let subnet_index = self.subnet_index(shared).await.with_context(|| {
+            format!(
+                "cannot wire up '{}/{}': the Coordinator has not assigned this Machine a subnet yet",
+                self.machine, spec.name
+            )
+        })?;
+        let net = network::setup_instance(&spec.name, &self.state_dir, subnet_index)?;
         let netns_path = PathBuf::from("/run/netns").join(&net.netns);
 
         eprintln!(
@@ -486,9 +596,9 @@ impl Keeper {
             command: spec.command.as_deref(),
             env: &env,
             netns_path: &netns_path,
-            // Step 6 replaces this with the in-netns DNS proxy address; until
-            // then the bridge gateway is a placeholder that resolves nothing.
-            dns_server: network::GATEWAY_IP,
+            // The in-Machine DNS proxy replaces this once it exists; until then
+            // the bridge gateway is a placeholder that resolves nothing.
+            dns_server: &network::gateway_for(subnet_index),
         };
         container::create_and_start(&container_spec)?;
 
@@ -517,6 +627,10 @@ impl Keeper {
         Ok(())
     }
 
+    /// Record what one Instance is doing, for the next heartbeat. The bridge IP
+    /// is looked up rather than passed in: it lives in the network allocation
+    /// file, which is the same source `setup_instance` draws from, so a report
+    /// can never disagree with the address actually wired up (ADR 0006).
     async fn report(
         &self,
         shared: &SharedKeeperState,
@@ -525,6 +639,7 @@ impl Keeper {
         restart_count: u32,
         last_exit_code: Option<i64>,
     ) {
+        let ip = network::instance_ip(service, &self.state_dir);
         let mut s = shared.lock().await;
         s.instances.insert(
             service.to_string(),
@@ -533,6 +648,7 @@ impl Keeper {
                 phase,
                 restart_count,
                 last_exit_code,
+                ip,
             },
         );
     }

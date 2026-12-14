@@ -6,7 +6,7 @@
 use crate::domain::{DnsEntry, InstancePhase, InstanceReport, MachineRecord, Service, ServiceSpec};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -56,12 +56,31 @@ impl DesiredState {
     /// name is the same Machine reconnecting; labels merge, so operator-set
     /// ones survive a Keeper restart.
     pub fn join_machine(&mut self, name: String, labels: BTreeMap<String, String>) {
-        let machine = self.machines.entry(name).or_insert_with(|| MachineRecord {
+        let needs_index = match self.machines.get(&name) {
+            Some(m) => m.subnet_index.is_none(),
+            None => true,
+        };
+        // Computed before any mutable borrow of `machines` is live:
+        // `next_free_subnet_index` reads every Machine's index.
+        let index = if needs_index {
+            next_free_subnet_index(&self.machines)
+        } else {
+            None
+        };
+
+        // The entry is created under the Machine's own name; `or_insert_with`
+        // cannot see it, so the name is filled in here rather than left empty.
+        let machine = self.machines.entry(name.clone()).or_insert_with(|| MachineRecord {
             name: String::new(),
             labels: BTreeMap::new(),
+            subnet_index: None,
         });
+        machine.name = name;
         for (k, v) in labels {
             machine.labels.insert(k, v);
+        }
+        if needs_index {
+            machine.subnet_index = index;
         }
     }
 
@@ -240,8 +259,20 @@ pub struct ObservedState {
 struct MachineObservation {
     last_heartbeat: Option<SystemTime>,
     instances: HashMap<String, InstanceReport>,
-    /// The Machine's IP address as reported by its Keeper.
+    /// The Machine's LAN IP address as reported by its Keeper. Peers route to
+    /// this address to reach the Machine's subnet (ADR 0006).
     ip: Option<String>,
+}
+
+/// Another Machine a Keeper must be able to route to: which subnet, and the LAN
+/// address that subnet is reached through. Crosses the heartbeat boundary, so it
+/// serialises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingPeer {
+    /// The peer's subnet index; its Instances live on `10.<index>.0/24`.
+    pub index: u8,
+    /// The peer's LAN IP, the next hop for that subnet.
+    pub lan_ip: String,
 }
 
 impl ObservedState {
@@ -251,7 +282,7 @@ impl ObservedState {
         &mut self,
         machine: String,
         instances: Vec<InstanceReport>,
-        ip: Option<String>,
+        lan_ip: Option<String>,
         now: SystemTime,
     ) {
         let observation = self.machines.entry(machine).or_default();
@@ -260,13 +291,40 @@ impl ObservedState {
             .into_iter()
             .map(|r| (r.service.clone(), r))
             .collect();
-        if ip.is_some() {
-            observation.ip = ip;
+        if lan_ip.is_some() {
+            observation.ip = lan_ip;
         }
     }
 
     pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
         self.machines.get(machine)?.last_heartbeat
+    }
+
+    /// The LAN IP one Machine's Keeper last reported.
+    pub fn lan_ip_of(&self, machine: &str) -> Option<&str> {
+        self.machines.get(machine)?.ip.as_deref()
+    }
+
+    /// Every other Machine that has a subnet index and a LAN IP its peers can
+    /// route to. This is the peer list each Keeper needs to build routes and NAT
+    /// exclusions (ADR 0006); a Machine that has not reported an IP yet cannot be
+    /// a route target, so it is left out.
+    pub fn routing_peers(&self, desired: &DesiredState, except: &str) -> Vec<RoutingPeer> {
+        let mut peers: Vec<RoutingPeer> = desired
+            .machines
+            .values()
+            .filter_map(|m| {
+                if m.name == except {
+                    return None;
+                }
+                Some(RoutingPeer {
+                    index: m.subnet_index?,
+                    lan_ip: self.lan_ip_of(&m.name)?.to_string(),
+                })
+            })
+            .collect();
+        peers.sort_by_key(|p| p.index);
+        peers
     }
 
     /// The Instances one Machine's Keeper has reported, by Service name.
@@ -276,9 +334,13 @@ impl ObservedState {
         self.machines.get(machine).map_or(&EMPTY, |o| &o.instances)
     }
 
-    /// Generate the full cluster-wide DNS mapping: every Service that is
-    /// assigned to a Machine whose Keeper has reported an IP and whose
-    /// Instance is Running. Returns entries sorted by name for determinism.
+    /// Generate the full cluster-wide DNS mapping: every Service whose Instance
+    /// is Running and has reported a bridge IP. Returns entries sorted by name
+    /// for determinism.
+    ///
+    /// The address is the Instance's own bridge IP, not its Machine's LAN IP:
+    /// a container listens only inside its namespace, so the Machine address
+    /// would hand callers something nothing accepts (ADR 0006).
     pub fn dns_entries(&self, desired: &DesiredState) -> Vec<DnsEntry> {
         let mut entries: Vec<DnsEntry> = desired
             .services
@@ -286,7 +348,6 @@ impl ObservedState {
             .filter_map(|svc| {
                 let machine_name = svc.machine.as_deref()?;
                 let obs = self.machines.get(machine_name)?;
-                let ip = obs.ip.as_deref()?;
                 // Only resolve services whose Instance is actually running.
                 let report = obs.instances.get(&svc.spec.name)?;
                 if report.phase != InstancePhase::Running {
@@ -294,7 +355,7 @@ impl ObservedState {
                 }
                 Some(DnsEntry {
                     name: svc.spec.name.clone(),
-                    ip: ip.to_string(),
+                    ip: report.ip.clone()?,
                 })
             })
             .collect();
@@ -390,6 +451,14 @@ pub fn machine_satisfies(machine: &MachineRecord, spec: &ServiceSpec) -> bool {
     spec.constraints
         .iter()
         .all(|c| machine.labels.get(&c.key).is_some_and(|v| v == &c.value))
+}
+
+/// The lowest subnet index (1–254) no Machine holds yet, or `None` when the
+/// space is exhausted. Index 0 is skipped: `10.0.0.0/24` would read as a network
+/// address rather than a usable one.
+fn next_free_subnet_index(machines: &BTreeMap<String, MachineRecord>) -> Option<u8> {
+    let taken: BTreeSet<u8> = machines.values().filter_map(|m| m.subnet_index).collect();
+    (1..=254u8).find(|i| !taken.contains(i))
 }
 
 /// Why no Machine can take this Service, for `service ls`.
@@ -492,6 +561,7 @@ mod tests {
             MachineRecord {
                 name: "m1".into(),
                 labels: [("os".to_string(), "linux".to_string())].into(),
+                subnet_index: None,
             },
         );
         DesiredState { services, machines }
@@ -551,6 +621,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            subnet_index: None,
         }
     }
 
@@ -852,6 +923,7 @@ mod tests {
                 phase: InstancePhase::Running,
                 restart_count: 2,
                 last_exit_code: None,
+                ip: None,
             }],
             None,
             SystemTime::now(),
@@ -896,17 +968,18 @@ mod tests {
     }
 
     #[test]
-    fn dns_entries_include_only_running_services_with_known_ips() {
+    fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
         let mut state = state_with_machines(&["m1", "m2"]);
         state.create_service(spec("web")).unwrap();
         state.create_service(spec("api")).unwrap();
         place_unassigned_services(&mut state);
-        // web -> m1, api -> m2 (least loaded)
 
         let mut observed = ObservedState::default();
         let now = SystemTime::now();
 
-        // m1 reports IP and a running instance (api landed on m1 by name order).
+        // m1 reports its LAN IP and a running instance with a bridge IP. The
+        // entry must carry the bridge IP: the LAN IP is where peers route *to*
+        // the Machine, not where a container listens (ADR 0006).
         observed.record_heartbeat(
             "m1".into(),
             vec![InstanceReport {
@@ -914,11 +987,12 @@ mod tests {
                 phase: InstancePhase::Running,
                 restart_count: 0,
                 last_exit_code: None,
+                ip: Some("10.1.0.2".into()),
             }],
-            Some("10.0.0.1".into()),
+            Some("192.168.1.10".into()),
             now,
         );
-        // m2 reports IP but its instance is not running yet.
+        // m2's instance is not running yet.
         observed.record_heartbeat(
             "m2".into(),
             vec![InstanceReport {
@@ -926,8 +1000,9 @@ mod tests {
                 phase: InstancePhase::Pulling,
                 restart_count: 0,
                 last_exit_code: None,
+                ip: Some("10.2.0.2".into()),
             }],
-            Some("10.0.0.2".into()),
+            Some("192.168.1.11".into()),
             now,
         );
 
@@ -935,7 +1010,7 @@ mod tests {
         // Only api is running; web is still pulling.
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "api");
-        assert_eq!(entries[0].ip, "10.0.0.1");
+        assert_eq!(entries[0].ip, "10.1.0.2");
 
         // Now m2's instance starts running.
         observed.record_heartbeat(
@@ -945,14 +1020,98 @@ mod tests {
                 phase: InstancePhase::Running,
                 restart_count: 0,
                 last_exit_code: None,
+                ip: Some("10.2.0.2".into()),
             }],
-            Some("10.0.0.2".into()),
+            Some("192.168.1.11".into()),
             now,
         );
         let entries = observed.dns_entries(&state);
         assert_eq!(entries.len(), 2);
         // Sorted by name.
         assert_eq!(entries[0].name, "api");
+        assert_eq!(entries[0].ip, "10.1.0.2");
         assert_eq!(entries[1].name, "web");
+        assert_eq!(entries[1].ip, "10.2.0.2");
+    }
+
+    #[test]
+    fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
+        // A Running report whose network is not wired up yet must not produce an
+        // entry: handing out a name with no address would send callers nowhere.
+        let mut state = state_with_machines(&["m1"]);
+        state.create_service(spec("web")).unwrap();
+        place_unassigned_services(&mut state);
+
+        let mut observed = ObservedState::default();
+        observed.record_heartbeat(
+            "m1".into(),
+            vec![InstanceReport {
+                service: "web".into(),
+                phase: InstancePhase::Running,
+                restart_count: 0,
+                last_exit_code: None,
+                ip: None,
+            }],
+            Some("192.168.1.10".into()),
+            SystemTime::now(),
+        );
+        assert!(observed.dns_entries(&state).is_empty());
+    }
+
+    #[test]
+    fn joining_machines_are_handed_distinct_subnet_indices() {
+        let mut state = DesiredState::default();
+        state.join_machine("m1".into(), BTreeMap::new());
+        state.join_machine("m2".into(), BTreeMap::new());
+        state.join_machine("m3".into(), BTreeMap::new());
+
+        let indices: Vec<Option<u8>> = ["m1", "m2", "m3"]
+            .iter()
+            .map(|n| state.machines[*n].subnet_index)
+            .collect();
+        assert_eq!(indices, vec![Some(1), Some(2), Some(3)]);
+
+        // Rejoining keeps the index: a Keeper restart must not move its Instances
+        // to another subnet and invalidate every DNS entry in the cluster.
+        state.join_machine("m2".into(), BTreeMap::new());
+        assert_eq!(state.machines["m2"].subnet_index, Some(2));
+    }
+
+    #[test]
+    fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
+        // Indices come from join_machine, so the Machines must go through it
+        // rather than being inserted directly.
+        let mut desired = DesiredState::default();
+        for name in ["m1", "m2", "m3"] {
+            desired.join_machine(name.into(), BTreeMap::new());
+        }
+        let mut observed = ObservedState::default();
+        let now = SystemTime::now();
+        // m3 has joined but not heartbeated: no LAN IP, so nobody can route to it.
+        observed.record_heartbeat("m1".into(), vec![], Some("192.168.1.10".into()), now);
+        observed.record_heartbeat("m2".into(), vec![], Some("192.168.1.11".into()), now);
+
+        // From m1's point of view: m2 is a peer, m3 is not yet reachable.
+        assert_eq!(
+            observed.routing_peers(&desired, "m1"),
+            vec![RoutingPeer {
+                index: 2,
+                lan_ip: "192.168.1.11".into(),
+            }]
+        );
+        // Sorted by subnet index regardless of join order.
+        assert_eq!(
+            observed.routing_peers(&desired, "m3"),
+            vec![
+                RoutingPeer {
+                    index: 1,
+                    lan_ip: "192.168.1.10".into(),
+                },
+                RoutingPeer {
+                    index: 2,
+                    lan_ip: "192.168.1.11".into(),
+                },
+            ]
+        );
     }
 }

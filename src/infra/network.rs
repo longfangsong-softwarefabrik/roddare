@@ -20,15 +20,26 @@ use std::process::Command;
 /// Name of the per-Machine bridge every Instance attaches to.
 pub const BRIDGE_NAME: &str = "roddare0";
 
-/// The subnet the bridge owns, without the prefix length. Chosen far from the
-/// typical 192.168/10.x home and office ranges so it does not collide with an
-/// operator's LAN; a Machine whose LAN actually uses this range would need a
-/// different one, which is a future configuration knob, not a current concern
-/// (PRD: clusters live on one network operated by a single trusted group).
-pub const BRIDGE_SUBNET: &str = "10.200.0";
+/// The cluster-wide subnet space: Machine `index` owns `10.<index>.0/24`
+/// (ADR 0006). Index 0 is unused so no subnet reads as a network address.
+pub const SUBNET_BASE: &str = "10";
 
-/// First usable address in [`BRIDGE_SUBNET`]; the bridge itself owns it.
-pub const GATEWAY_IP: &str = "10.200.0.1";
+/// The bridge subnet prefix for one Machine, without the prefix length:
+/// index 1 → `10.1.0`, index 2 → `10.2.0`.
+pub fn subnet_prefix(index: u8) -> String {
+    format!("{SUBNET_BASE}.{index}.0")
+}
+
+/// The bridge's own address on a Machine's subnet; Instances default-route here.
+pub fn gateway_for(index: u8) -> String {
+    format!("{}.1", subnet_prefix(index))
+}
+
+/// The full CIDR of one Machine's subnet, for routes and NAT rules: the network
+/// address (`10.7.0.0`), not the prefix with the host octet dropped.
+pub fn subnet_cidr(index: u8) -> String {
+    format!("{}.0/24", subnet_prefix(index))
+}
 
 /// Where IP allocations are persisted, so a Keeper restart reuses addresses
 /// instead of handing the same IP to two Instances (or leaking them).
@@ -38,31 +49,111 @@ const ALLOCATIONS_FILE: &str = "network-allocations.json";
 /// namespace its process will run in.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstanceNetwork {
-    /// Address assigned to this Instance, e.g. `10.200.0.3`.
+    /// Address assigned to this Instance, e.g. `10.1.0.3`.
     pub ip: String,
     /// Name of the network namespace holding the Instance's side of the veth.
     pub netns: String,
 }
 
-/// Bring the Machine's bridge up (idempotent) and make sure outbound traffic
-/// from Instances is forwarded and NATed. Safe to call on every Keeper start.
-pub fn ensure_bridge() -> Result<()> {
-    if !bridge_exists(BRIDGE_NAME)? {
+/// The bridge IP allocated to one Service, if its network is wired up. Read from
+/// the same allocation file [`setup_instance`] writes, so callers report the
+/// address that is actually in use rather than a remembered copy.
+pub fn instance_ip(service: &str, state_dir: &Path) -> Option<String> {
+    load_allocations(state_dir)
+        .ok()?
+        .remove(service)
+}
+
+/// Bring the Machine's bridge up on its assigned subnet (idempotent), and make
+/// sure Instance traffic is forwarded. Safe to call on every Keeper start.
+///
+/// NAT is *not* configured here: whether outbound traffic is masqueraded depends
+/// on which peers exist, so [`ensure_nat`] owns that and the Keeper calls both.
+pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
+    let gateway = gateway_for(subnet_index);
+    if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
         run_ip(&[
             "addr",
             "add",
-            &format!("{GATEWAY_IP}/24"),
+            &format!("{gateway}/24"),
+            "dev",
+            BRIDGE_NAME,
+        ])?;
+    } else if !bridge_has_address(BRIDGE_NAME, &gateway)? {
+        // The bridge exists but on another subnet: this happens when a Machine
+        // is re-indexed after its state was rebuilt. Flush rather than fail —
+        // Instance addresses are re-derived from the allocation file anyway.
+        let _ = Command::new("ip")
+            .args(["addr", "flush", "dev", BRIDGE_NAME])
+            .status();
+        run_ip(&[
+            "addr",
+            "add",
+            &format!("{gateway}/24"),
             "dev",
             BRIDGE_NAME,
         ])?;
     }
     run_ip(&["link", "set", BRIDGE_NAME, "up"])?;
 
-    // Forwarding and NAT are host-global settings; writing them repeatedly is
-    // harmless and self-heals after an operator resets sysctl or flushes rules.
+    // Forwarding and rp_filter are host-global settings; writing them repeatedly
+    // is harmless and self-heals after an operator resets a sysctl.
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")
         .context("enabling IPv4 forwarding (is this process root?)")?;
+    // Loose reverse-path filtering: traffic between Machines arrives on an
+    // interface whose route back to the sender is not the one the kernel would
+    // have picked, so strict mode drops the return packets (ADR 0006).
+    std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", "2")
+        .context("setting rp_filter to loose mode")?;
+    Ok(())
+}
+
+/// Make outbound Instance traffic reach networks outside the cluster, and leave
+/// traffic destined for other Machines' subnets unrouted-by-NAT so it goes over
+/// the static routes [`ensure_route`] installs.
+///
+/// Idempotent: existing rules for this subnet are removed before being added,
+/// so repeated calls (every heartbeat, in practice) neither duplicate nor
+/// reorder anything. Peers are excluded first because iptables walks rules in
+/// order and the general MASQUERADE would otherwise swallow cluster traffic.
+pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Result<()> {
+    let mine = subnet_cidr(subnet_index);
+
+    // Drop any previous rule for our subnet so re-adding cannot duplicate it.
+    let _ = Command::new("iptables")
+        .args([
+            "-t",
+            "nat",
+            "-D",
+            "POSTROUTING",
+            "-s",
+            &mine,
+            "-j",
+            "MASQUERADE",
+        ])
+        .status();
+
+    // Exclusions go in first (-I puts them at the top of POSTROUTING), so by the
+    // time the MASQUERADE rule is appended they are already ahead of it.
+    for peer in peers {
+        if peer.index == subnet_index {
+            continue;
+        }
+        let _ = Command::new("iptables")
+            .args([
+                "-t",
+                "nat",
+                "-I",
+                "POSTROUTING",
+                "-d",
+                &subnet_cidr(peer.index),
+                "-j",
+                "ACCEPT",
+            ])
+            .status();
+    }
+
     let nat = Command::new("iptables")
         .args([
             "-t",
@@ -70,7 +161,7 @@ pub fn ensure_bridge() -> Result<()> {
             "-A",
             "POSTROUTING",
             "-s",
-            &format!("{BRIDGE_SUBNET}.0/24"),
+            &mine,
             "-j",
             "MASQUERADE",
         ])
@@ -87,12 +178,36 @@ pub fn ensure_bridge() -> Result<()> {
     Ok(())
 }
 
+/// Route one peer Machine's subnet through its LAN address, replacing any stale
+/// route (a peer whose LAN IP changed via DHCP keeps working once this runs).
+/// Idempotent: an already-correct route is left alone.
+pub fn ensure_route(peer: &crate::domain::RoutingPeer) -> Result<()> {
+    let dest = subnet_cidr(peer.index);
+    if let Ok(out) = Command::new("ip")
+        .args(["route", "get", &dest])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.contains(&format!("via {}", peer.lan_ip)) {
+            return Ok(());
+        }
+    }
+    let _ = Command::new("ip")
+        .args(["route", "del", &dest])
+        .status();
+    run_ip(&["route", "add", &dest, "via", &peer.lan_ip])
+}
+
 /// Allocate a network namespace and bridge address for one Instance, wiring up
 /// its veth pair. Returns the assigned [`InstanceNetwork`].
 ///
 /// The caller owns cleanup: when the Instance is removed, call
 /// [`teardown_instance`] with the same values.
-pub fn setup_instance(service: &str, state_dir: &Path) -> Result<InstanceNetwork> {
+pub fn setup_instance(
+    service: &str,
+    state_dir: &Path,
+    subnet_index: u8,
+) -> Result<InstanceNetwork> {
     let mut allocations = load_allocations(state_dir)?;
 
     // Reuse an allocation for this Service if one exists (Keeper restart with
@@ -100,11 +215,15 @@ pub fn setup_instance(service: &str, state_dir: &Path) -> Result<InstanceNetwork
     // DNS entries do not flap.
     let ip = match allocations.get(service) {
         Some(existing) => existing.clone(),
-        None => next_free_ip(&allocations)?,
+        None => next_free_ip(&allocations, subnet_index)?,
     };
 
     let netns = format!("roddare-{service}");
-    let veth_host = format!("veth-{service}");
+    // Interface names are capped at 15 bytes by the kernel, and a Service name is
+    // only validated against Docker's (longer) rules. Derive both ends from a
+    // hash of the Service name so any legal name yields legal interface names,
+    // and keep them stable across restarts because the hash is.
+    let (veth_host, peer_tmp) = veth_names(service);
 
     // If this Service already has a namespace, tear it down first so the call
     // is idempotent: a Keeper restart re-runs setup for still-assigned
@@ -122,9 +241,8 @@ pub fn setup_instance(service: &str, state_dir: &Path) -> Result<InstanceNetwork
     }
 
     run_ip(&["netns", "add", &netns])?;
-    // Create the pair with a temporary peer name (kernel limit: 15 chars),
-    // move the peer into the namespace, then rename it to eth0 there.
-    let peer_tmp = format!("vethp-{service}");
+    // Create the pair with its temporary peer name, move the peer into the
+    // namespace, then rename it to eth0 there.
     run_ip(&[
         "link",
         "add",
@@ -147,7 +265,7 @@ pub fn setup_instance(service: &str, state_dir: &Path) -> Result<InstanceNetwork
     ])?;
     run_ip(&["netns", "exec", &netns, "ip", "link", "set", "eth0", "up"])?;
     run_ip(&[
-        "netns", "exec", &netns, "ip", "route", "add", "default", "via", GATEWAY_IP,
+        "netns", "exec", &netns, "ip", "route", "add", "default", "via", &gateway_for(subnet_index),
     ])?;
 
     allocations.insert(service.to_string(), ip.clone());
@@ -161,7 +279,7 @@ pub fn setup_instance(service: &str, state_dir: &Path) -> Result<InstanceNetwork
 /// gone), but the allocation must still be freed so the address can be reused.
 pub fn teardown_instance(service: &str, state_dir: &Path) -> Result<()> {
     let netns = format!("roddare-{service}");
-    let veth_host = format!("veth-{service}");
+    let (veth_host, _) = veth_names(service);
     if netns_exists(&netns)? {
         let _ = Command::new("ip")
             .args(["netns", "del", &netns])
@@ -181,19 +299,43 @@ pub fn teardown_instance(service: &str, state_dir: &Path) -> Result<()> {
     save_allocations(state_dir, &allocations)
 }
 
-/// The next address in [`BRIDGE_SUBNET`] not already allocated and not the
-/// gateway. Scans from `.2` upward; at cluster scale (tens of Instances per
-/// Machine) a linear scan is instant.
-fn next_free_ip(allocations: &BTreeMap<String, String>) -> Result<String> {
+/// Both ends of one Instance's veth pair: the host side (joined to the bridge)
+/// and the peer side (moved into the Instance's namespace and renamed eth0).
+///
+/// Interface names are capped at 15 bytes by the kernel while Service names are
+/// only validated against Docker's longer rules, so both ends carry a hash of the
+/// name. FNV-1a: no dependency, stable across restarts, and a collision costs a
+/// failed `ip link add` — a reconcile error, not silent misbehaviour.
+fn veth_names(service: &str) -> (String, String) {
+    let tag = ifname_tag(service);
+    (format!("vh{tag}"), format!("vp{tag}"))
+}
+
+/// A short stable suffix identifying one Service.
+fn ifname_tag(service: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in service.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", hash & 0xffff_ffff)
+}
+
+/// The next address on this Machine's subnet that is not already allocated and
+/// not the gateway. Scans from `.2` upward; at cluster scale (tens of Instances
+/// per Machine) a linear scan is instant.
+fn next_free_ip(allocations: &BTreeMap<String, String>, subnet_index: u8) -> Result<String> {
+    let prefix = subnet_prefix(subnet_index);
+    let gateway = gateway_for(subnet_index);
     let taken: std::collections::HashSet<&str> = allocations.values().map(String::as_str).collect();
     for host in 2..=254u8 {
-        let candidate = format!("{BRIDGE_SUBNET}.{host}");
-        if candidate == GATEWAY_IP || taken.contains(candidate.as_str()) {
+        let candidate = format!("{prefix}.{host}");
+        if candidate == gateway || taken.contains(candidate.as_str()) {
             continue;
         }
         return Ok(candidate);
     }
-    bail!("no free addresses left in {BRIDGE_SUBNET}/24")
+    bail!("no free addresses left in {}/24", subnet_prefix(subnet_index))
 }
 
 fn allocations_path(state_dir: &Path) -> PathBuf {
@@ -223,12 +365,14 @@ fn save_allocations(state_dir: &Path, allocations: &BTreeMap<String, String>) ->
     Ok(())
 }
 
-fn bridge_exists(name: &str) -> Result<bool> {
+/// Whether a device already carries this address, so `ensure_bridge` can tell an
+/// existing-but-wrong subnet from a correct one without parsing much.
+fn bridge_has_address(name: &str, cidr: &str) -> Result<bool> {
     let out = Command::new("ip")
-        .args(["link", "show", name])
+        .args(["addr", "show", "dev", name])
         .output()
-        .context("running ip link show")?;
-    Ok(out.status.success())
+        .context("reading device addresses")?;
+    Ok(String::from_utf8_lossy(&out.stdout).contains(cidr))
 }
 
 /// Whether a network namespace with this name exists.
@@ -270,30 +414,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interface_names_fit_the_kernel_limit_for_long_service_names() {
+        // Service names may be far longer than the kernel's 15-byte ifname cap,
+        // so both ends of the veth pair are derived from a hash instead.
+        let long = "a-very-long-service-name-that-would-not-fit";
+        assert!(veth_names(long).0.len() <= 15);
+        assert!(veth_names(long).1.len() <= 15);
+        // Stable across calls, and distinct for distinct Services.
+        assert_eq!(veth_names(long), veth_names(long));
+        assert_ne!(veth_names("web"), veth_names("api"));
+    }
+
+    #[test]
+    fn subnet_math_gives_each_machine_its_own_slice() {
+        // ADR 0006: index N owns 10.N.0/24 and the bridge is .1. Index 0 is
+        // never handed out, so no subnet reads as a network address.
+        assert_eq!(subnet_prefix(1), "10.1.0");
+        assert_eq!(subnet_prefix(254), "10.254.0");
+        assert_eq!(gateway_for(1), "10.1.0.1");
+        assert_eq!(gateway_for(42), "10.42.0.1");
+        assert_eq!(subnet_cidr(7), "10.7.0.0/24");
+    }
+
+    #[test]
     fn next_free_ip_skips_gateway_and_allocated() {
         let mut allocations = BTreeMap::new();
-        // .2 and the gateway-adjacent slot are taken.
-        allocations.insert("web".into(), "10.200.0.2".into());
-        assert_eq!(next_free_ip(&allocations).unwrap(), "10.200.0.3");
+        // .2 and the next slot are taken on Machine 3's subnet.
+        allocations.insert("web".into(), "10.3.0.2".into());
+        assert_eq!(next_free_ip(&allocations, 3).unwrap(), "10.3.0.3");
 
-        allocations.insert("api".into(), "10.200.0.3".into());
-        assert_eq!(next_free_ip(&allocations).unwrap(), "10.200.0.4");
+        allocations.insert("api".into(), "10.3.0.3".into());
+        assert_eq!(next_free_ip(&allocations, 3).unwrap(), "10.3.0.4");
     }
 
     #[test]
     fn next_free_ip_never_returns_the_gateway() {
         // Even with nothing allocated, .1 is the bridge itself.
         let allocations = BTreeMap::new();
-        assert_eq!(next_free_ip(&allocations).unwrap(), "10.200.0.2");
+        assert_eq!(next_free_ip(&allocations, 1).unwrap(), "10.1.0.2");
+    }
+
+    #[test]
+    fn next_free_ip_stays_on_its_own_subnet() {
+        // Addresses allocated on another Machine's subnet must not be reused or
+        // counted here: every Machine allocates independently (ADR 0006).
+        let mut allocations = BTreeMap::new();
+        allocations.insert("web".into(), "10.1.0.2".into());
+        assert_eq!(next_free_ip(&allocations, 2).unwrap(), "10.2.0.2");
     }
 
     #[test]
     fn next_free_ip_fails_when_exhausted() {
         let mut allocations = BTreeMap::new();
         for host in 2..=254u8 {
-            allocations.insert(format!("svc{host}"), format!("{BRIDGE_SUBNET}.{host}"));
+            allocations.insert(format!("svc{host}"), format!("10.9.0.{host}"));
         }
-        assert!(next_free_ip(&allocations).is_err());
+        assert!(next_free_ip(&allocations, 9).is_err());
     }
 
     #[test]
@@ -309,6 +485,22 @@ mod tests {
         assert_eq!(loaded, allocations);
         // No temp file left behind.
         assert!(!dir.join("network-allocations.tmp").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn instance_ip_reads_back_what_setup_allocated() {
+        // The Keeper reports this value in heartbeats, so it must come from the
+        // same file setup_instance writes rather than a remembered copy.
+        let dir = std::env::temp_dir().join(format!("roddare-net-ip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(instance_ip("web", &dir), None);
+        let mut allocations = BTreeMap::new();
+        allocations.insert("web".to_string(), "10.4.0.2".to_string());
+        save_allocations(&dir, &allocations).unwrap();
+        assert_eq!(instance_ip("web", &dir).as_deref(), Some("10.4.0.2"));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

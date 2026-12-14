@@ -11,7 +11,6 @@ mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use infra::network::GATEWAY_IP;
 use domain::{LabelConstraint, ServiceSpec};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -131,12 +130,19 @@ enum ImageCmd {
 
 #[derive(Subcommand)]
 enum NetworkCmd {
-    /// Bring up the Machine bridge and NAT rules (idempotent).
-    BridgeUp,
+    /// Bring up the Machine bridge on its assigned subnet (idempotent).
+    BridgeUp {
+        /// This Machine's subnet index; its Instances live on 10.<index>.0/24.
+        #[arg(long)]
+        subnet: u8,
+    },
     /// Allocate a namespace + address for one Service and print them as JSON.
     InstanceUp {
         /// Service name; also names its namespace and veth.
         service: String,
+        /// This Machine's subnet index.
+        #[arg(long)]
+        subnet: u8,
         /// State directory holding allocation records.
         #[arg(long, default_value = "/var/lib/roddare")]
         state: PathBuf,
@@ -268,13 +274,17 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Network { cmd } => match cmd {
-            NetworkCmd::BridgeUp => {
-                infra::network::ensure_bridge()?;
-                println!("bridge {} up ({GATEWAY_IP})", infra::network::BRIDGE_NAME);
+            NetworkCmd::BridgeUp { subnet } => {
+                infra::network::ensure_bridge(subnet)?;
+                println!(
+                    "bridge {} up ({})",
+                    infra::network::BRIDGE_NAME,
+                    infra::network::gateway_for(subnet)
+                );
                 Ok(())
             }
-            NetworkCmd::InstanceUp { service, state } => {
-                let net = infra::network::setup_instance(&service, &state)?;
+            NetworkCmd::InstanceUp { service, subnet, state } => {
+                let net = infra::network::setup_instance(&service, &state, subnet)?;
                 println!("{}", serde_json::to_string(&net)?);
                 Ok(())
             }

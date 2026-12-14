@@ -29,6 +29,6 @@ pub use model::{
 };
 
 pub use state::{
-    DesiredState, LabelChangeError, ObservedState, ServiceStatus, load, place_unassigned_services,
-    save_atomic,
+    DesiredState, LabelChangeError, ObservedState, RoutingPeer, ServiceStatus, load,
+    place_unassigned_services, save_atomic,
 };

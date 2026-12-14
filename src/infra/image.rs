@@ -121,10 +121,10 @@ fn find_for_reference(store_dir: &Path, image_ref: &str) -> Option<PathBuf> {
         if !dir.join("rootfs").exists() {
             continue;
         }
-        if let Ok(marker) = std::fs::read_to_string(dir.join("roddare.reference")) {
-            if marker.trim() == image_ref {
-                return Some(dir.join("rootfs"));
-            }
+        if let Ok(marker) = std::fs::read_to_string(dir.join("roddare.reference"))
+            && marker.trim() == image_ref
+        {
+            return Some(dir.join("rootfs"));
         }
     }
     None

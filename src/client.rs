@@ -144,7 +144,7 @@ pub async fn machine_ls(coordinator: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     // MachineView is Serialize-only on the server; deserialize via Value.
-    let header = ["NAME", "LABELS", "LAST HEARTBEAT", "SERVICES"];
+    let header = ["NAME", "SUBNET", "LABELS", "LAST HEARTBEAT", "SERVICES"];
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|m| {
@@ -167,7 +167,14 @@ pub async fn machine_ls(coordinator: &str, json: bool) -> Result<()> {
             } else {
                 m.services.join(",")
             };
-            vec![m.name.clone(), labels, heartbeat, services]
+            // The subnet is what an operator needs when debugging why two Machines
+            // cannot reach each other: it says which slice of the cluster space this
+            // one owns (ADR 0006).
+            let subnet = match m.subnet_index {
+                Some(i) => format!("10.{i}.0.0/24"),
+                None => "-".to_string(),
+            };
+            vec![m.name.clone(), subnet, labels, heartbeat, services]
         })
         .collect();
     print_table(&header, &rows);
