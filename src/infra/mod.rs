@@ -19,3 +19,4 @@
 //! can be extracted when a second consumer appears.
 
 pub mod image;
+pub mod network;

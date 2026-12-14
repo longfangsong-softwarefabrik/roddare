@@ -11,6 +11,7 @@ mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use infra::network::GATEWAY_IP;
 use domain::{LabelConstraint, ServiceSpec};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -78,6 +79,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ImageCmd,
     },
+    /// Manage this Machine's Instance network (runs as root, no Coordinator).
+    Network {
+        #[command(subcommand)]
+        cmd: NetworkCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -89,6 +95,26 @@ enum ImageCmd {
         /// Store directory for pulled images.
         #[arg(long, default_value = "/var/lib/roddare/images")]
         store: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetworkCmd {
+    /// Bring up the Machine bridge and NAT rules (idempotent).
+    BridgeUp,
+    /// Allocate a namespace + address for one Service and print them as JSON.
+    InstanceUp {
+        /// Service name; also names its namespace and veth.
+        service: String,
+        /// State directory holding allocation records.
+        #[arg(long, default_value = "/var/lib/roddare")]
+        state: PathBuf,
+    },
+    /// Tear down one Instance's network and free its address.
+    InstanceDown {
+        service: String,
+        #[arg(long, default_value = "/var/lib/roddare")]
+        state: PathBuf,
     },
 }
 
@@ -205,6 +231,23 @@ async fn main() -> Result<()> {
             ImageCmd::Pull { reference, store } => {
                 let rootfs = infra::image::pull(&reference, &store).await?;
                 println!("{}", rootfs.display());
+                Ok(())
+            }
+        },
+        Cmd::Network { cmd } => match cmd {
+            NetworkCmd::BridgeUp => {
+                infra::network::ensure_bridge()?;
+                println!("bridge {} up ({GATEWAY_IP})", infra::network::BRIDGE_NAME);
+                Ok(())
+            }
+            NetworkCmd::InstanceUp { service, state } => {
+                let net = infra::network::setup_instance(&service, &state)?;
+                println!("{}", serde_json::to_string(&net)?);
+                Ok(())
+            }
+            NetworkCmd::InstanceDown { service, state } => {
+                infra::network::teardown_instance(&service, &state)?;
+                println!("instance '{service}' network removed");
                 Ok(())
             }
         },
