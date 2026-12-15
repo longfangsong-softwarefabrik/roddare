@@ -1,0 +1,345 @@
+//! Container lifecycle via runc: bundle preparation, detached start/stop, and
+//! exit observation (ADR 0005).
+//!
+//! This is *mechanism*: it answers "how do I run this rootfs as an isolated
+//! process on this Machine", never "should this Instance be running" — that
+//! decision lives in [`crate::domain::restart`] and is orchestrated by
+//! [`crate::application::keeper`].
+//!
+//! runc is invoked as an external binary rather than embedded as a library.
+//! The OCI runtime spec it consumes is generated here, so the compliance bar
+//! is "runc accepts our bundles", not full spec conformance (ADR 0005).
+//!
+//! Lifecycle model: `runc create` + `runc start` launch the container detached
+//! and return immediately; [`state`] then reports its state by parsing
+//! `runc list --format json`. The Keeper drives restarts from those
+//! observations. Nothing here blocks or supervises — one short-lived command
+//! per action, which also means a Keeper restart loses no state: runc's own
+//! records under `/run/roddare/runc` survive it (ADR 0003).
+//!
+//! Known gap: runc does not persist the init process's exit code anywhere
+//! readable after the fact (`state.json` has no status field; `list` reports
+//! only running/stopped). [`state`] therefore reports exits without a code;
+//! exact codes for restart accounting are a follow-up (the proto and PoC both
+//! surfaced this — Docker gave them for free, runc does not).
+
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Where runc keeps its per-container state. Survives Keeper restarts.
+const RUNC_ROOT: &str = "/run/roddare/runc";
+
+/// What [`state`] found out about one container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerState {
+    /// The container exists and its init process is running.
+    Running,
+    /// The container exists but has exited. runc does not record the exit code
+    /// (see module docs), so no code is carried here.
+    Exited,
+    /// No record: the container was never created here, or was deleted.
+    Missing,
+}
+
+/// Everything needed to start one Instance, assembled by the caller.
+pub struct ContainerSpec<'a> {
+    /// Service name; doubles as the runc container id and bundle directory name.
+    pub service: &'a str,
+    /// Extracted rootfs directory (from [`super::image::pull`]).
+    pub rootfs: &'a Path,
+    /// Command to run as the container's init process. `None` means the image
+    /// declares no usable command and roddare has no entrypoint support yet;
+    /// a placeholder keeps the container alive instead of crash-looping.
+    pub command: Option<&'a [String]>,
+    /// Environment variables, as `K=V` pairs.
+    pub env: &'a [(String, String)],
+    /// Path of the network namespace this Instance runs in
+    /// (`/run/netns/<name>`, from [`super::network`]). runc joins it instead of
+    /// creating a fresh one, so the veth and addresses survive.
+    pub netns_path: &'a Path,
+    /// Address to write into the container's `/etc/resolv.conf`. Today this is
+    /// the Machine's DNS proxy; Step 6 wires the proxy itself up.
+    pub dns_server: &'a str,
+}
+
+/// Create and start one Instance detached. Fails if a container with this id
+/// already exists — the caller checks or removes first (the Keeper's
+/// reconcile loop does exactly that).
+pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
+    let bundle = prepare_bundle(spec)?;
+
+    let config = generate_spec(spec, &bundle.join("resolv.conf"));
+    std::fs::write(
+        bundle.join("config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )
+    .context("writing OCI config.json")?;
+
+    run_runc(&["create", spec.service], &bundle)?;
+    run_runc(&["start", spec.service], &bundle)?;
+    Ok(())
+}
+
+/// What happened to the container's init process, read from `runc list`.
+pub fn state(service: &str) -> Result<ContainerState> {
+    let output = Command::new("runc")
+        .args(["--root", RUNC_ROOT, "list", "--format", "json"])
+        .output()
+        .context("spawning runc list (is runc installed?)")?;
+    if !output.status.success() {
+        bail!(
+            "`runc list` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).context("parsing runc list output")?;
+
+    for entry in entries {
+        if entry["id"].as_str() == Some(service) {
+            return Ok(match entry["status"].as_str() {
+                Some("running") | Some("created") | Some("paused") => ContainerState::Running,
+                Some("stopped") => ContainerState::Exited,
+                other => bail!("unexpected runc status {other:?} for '{service}'"),
+            });
+        }
+    }
+    Ok(ContainerState::Missing)
+}
+
+/// Stop and delete one container, then remove its bundle. Best-effort on stop
+/// (it may already be dead); the unmount must happen before the bundle is
+/// deleted, or `remove_dir_all` would recurse into the image store through the
+/// bind mount and destroy shared image data.
+pub fn remove(service: &str) -> Result<()> {
+    let bundle = bundle_dir(service);
+    // Force covers a container that refuses to stop; "does not exist" is fine.
+    let _ = run_runc_quiet(&["delete", "--force", service], &bundle);
+
+    if bundle.join("rootfs").exists() {
+        let umount = Command::new("umount")
+            .arg(bundle.join("rootfs"))
+            .status()
+            .context("spawning umount")?;
+        if !umount.success() {
+            // Not mounted (fresh bundle, or already unmounted): fine. A real
+            // failure shows up as remove_dir_all failing below.
+        }
+    }
+    if bundle.exists() {
+        std::fs::remove_dir_all(&bundle)
+            .with_context(|| format!("removing bundle {}", bundle.display()))?;
+    }
+    Ok(())
+}
+
+// ---- internals -------------------------------------------------------------
+
+fn bundle_dir(service: &str) -> PathBuf {
+    PathBuf::from("/run/roddare/bundles").join(service)
+}
+
+/// Prepare the bundle directory: clear leftovers, bind-mount the image store's
+/// rootfs in, and write this container's private resolv.conf. The resolv.conf
+/// lives in the bundle (not inside the rootfs) and is mounted over
+/// `/etc/resolv.conf` by the OCI spec, so the shared image store stays
+/// read-only — until per-container overlay upperdirs land, writing through the
+/// bind mount would mutate every container using that image.
+fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
+    let bundle = bundle_dir(spec.service);
+
+    if bundle.exists() {
+        // A previous run may have left the rootfs mounted; unmount first so
+        // remove_dir_all cannot touch image data through the mount point.
+        if bundle.join("rootfs").exists() {
+            let _ = Command::new("umount").arg(bundle.join("rootfs")).status();
+        }
+        std::fs::remove_dir_all(&bundle)
+            .with_context(|| format!("clearing stale bundle {}", bundle.display()))?;
+    }
+    std::fs::create_dir_all(bundle.join("rootfs"))?;
+
+    let status = Command::new("mount")
+        .args([
+            "--bind",
+            &spec.rootfs.to_string_lossy(),
+            &bundle.join("rootfs").to_string_lossy(),
+        ])
+        .status()
+        .context("spawning mount --bind")?;
+    if !status.success() {
+        bail!("mount --bind {} failed", spec.rootfs.display());
+    }
+
+    std::fs::write(
+        bundle.join("resolv.conf"),
+        format!(
+            "nameserver {}\nsearch roddare\noptions ndots:5\n",
+            spec.dns_server
+        ),
+    )
+    .context("writing resolv.conf")?;
+
+    Ok(bundle)
+}
+
+/// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
+/// (verified on the target Machines), not full spec conformance.
+fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path) -> serde_json::Value {
+    let args: Vec<String> = match spec.command {
+        Some(cmd) => cmd.to_vec(),
+        // No command declared and no image entrypoint support yet: a placeholder
+        // that stays alive. An instantly-exiting container would read as a crash
+        // and send the Keeper into its restart back-off loop.
+        None => vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo 'roddare: no command declared for this Service' && sleep infinity".to_string(),
+        ],
+    };
+    let mut env = vec![
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        "HOME=/root".to_string(),
+    ];
+    for (k, v) in spec.env {
+        env.push(format!("{k}={v}"));
+    }
+
+    serde_json::json!({
+        "ociVersion": "1.0.2",
+        "process": {
+            "terminal": false,
+            "user": {"uid": 0, "gid": 0},
+            "args": args,
+            "env": env,
+            "cwd": "/",
+            "capabilities": {"bounding": [], "effective": []},
+            "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024}]
+        },
+        "root": {"path": "rootfs", "readonly": true},
+        "hostname": format!("roddare-{}", spec.service),
+        "mounts": [
+            {"destination": "/proc", "type": "proc", "source": "proc"},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+             "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+            {"destination": "/etc/resolv.conf", "type": "bind",
+             "source": resolv_conf.to_string_lossy(),
+             "options": ["rbind", "rprivate"]}
+        ],
+        "linux": {
+            // The network namespace is pre-built by infra::network; runc joins
+            // it instead of creating a fresh one, so the veth/addresses survive.
+            "namespaces": [
+                {"type": "pid"},
+                {"type": "network", "path": spec.netns_path.to_string_lossy()},
+                {"type": "ipc"},
+                {"type": "uts"},
+                {"type": "mount"}
+            ],
+            "resources": {"devices": [{"allow": false, "access": "rwm"}]},
+            "maskedPaths": [
+                "/proc/kcore", "/proc/latency_stats", "/proc/timer_list",
+                "/proc/sched_debug"
+            ],
+            "readonlyPaths": ["/proc/asound", "/proc/bus", "/proc/fs",
+                             "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
+        }
+    })
+}
+
+fn run_runc(args: &[&str], bundle: &Path) -> Result<()> {
+    let status = Command::new("runc")
+        .args(["--root", RUNC_ROOT])
+        .args(args)
+        .current_dir(bundle)
+        .status()
+        .context("spawning runc (is it installed?)")?;
+    if !status.success() {
+        bail!("`runc {}` exited with {:?}", args.join(" "), status.code());
+    }
+    Ok(())
+}
+
+fn run_runc_quiet(args: &[&str], bundle: &Path) -> Result<()> {
+    let output = Command::new("runc")
+        .args(["--root", RUNC_ROOT])
+        .args(args)
+        .current_dir(bundle)
+        .output()
+        .context("spawning runc")?;
+    if !output.status.success() {
+        bail!(
+            "`runc {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec<'a>(command: Option<&'a [String]>, env: &'a [(String, String)]) -> ContainerSpec<'a> {
+        ContainerSpec {
+            service: "web",
+            rootfs: Path::new("/store/rootfs"),
+            command,
+            env,
+            netns_path: Path::new("/run/netns/roddare-web"),
+            dns_server: "10.200.0.1",
+        }
+    }
+
+    #[test]
+    fn spec_joins_the_prebuilt_netns_and_mounts_resolv_conf() {
+        let env = [("PORT".to_string(), "80".to_string())];
+        let command = vec![
+            "nginx".to_string(),
+            "-g".to_string(),
+            "daemon off;".to_string(),
+        ];
+        let s = spec(Some(&command), &env);
+        let config = generate_spec(&s, Path::new("/run/roddare/bundles/web/resolv.conf"));
+
+        let namespaces = config["linux"]["namespaces"].as_array().unwrap();
+        let network = namespaces
+            .iter()
+            .find(|n| n["type"] == "network")
+            .expect("network namespace entry");
+        assert_eq!(network["path"], "/run/netns/roddare-web");
+
+        let mounts = config["mounts"].as_array().unwrap();
+        let resolv = mounts
+            .iter()
+            .find(|m| m["destination"] == "/etc/resolv.conf")
+            .expect("resolv.conf mount");
+        assert_eq!(resolv["source"], "/run/roddare/bundles/web/resolv.conf");
+
+        // Declared command wins over the placeholder.
+        assert_eq!(config["process"]["args"][0], "nginx");
+        // Env from the Service declaration is present.
+        let env = config["process"]["env"].as_array().unwrap();
+        assert!(env.iter().any(|e| e == "PORT=80"));
+    }
+
+    #[test]
+    fn spec_without_command_uses_a_placeholder_that_stays_alive() {
+        // A container with no command must not exit instantly (the Keeper would
+        // read it as a crash and restart-loop); the placeholder sleeps.
+        let env: [(String, String); 0] = [];
+        let s = spec(None, &env);
+        let config = generate_spec(&s, Path::new("/x/resolv.conf"));
+        let args = config["process"]["args"].as_array().unwrap();
+        assert!(
+            args.iter()
+                .any(|a| a.as_str().is_some_and(|s| s.contains("sleep")))
+        );
+    }
+
+    // state() shells out to runc and is exercised end-to-end on the target
+    // Machines (see scripts/e2e.sh); unit-testing it here would only test that
+    // this dev machine happens to have runc installed.
+}

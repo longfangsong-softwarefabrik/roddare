@@ -7,6 +7,7 @@
 mod application;
 mod client;
 mod domain;
+mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -72,6 +73,86 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MachineCmd,
     },
+    /// Manage the local image store (runs on this Machine, no Coordinator).
+    Image {
+        #[command(subcommand)]
+        cmd: ImageCmd,
+    },
+    /// Manage this Machine's Instance network (runs as root, no Coordinator).
+    Network {
+        #[command(subcommand)]
+        cmd: NetworkCmd,
+    },
+    /// Run one container directly via runc (verification aid; the Keeper does
+    /// this internally as part of reconciliation).
+    Container {
+        #[command(subcommand)]
+        cmd: ContainerCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContainerCmd {
+    /// Create, start and check one container; prints its state.
+    Run {
+        /// Service name (also the runc id).
+        service: String,
+        /// Extracted rootfs directory.
+        #[arg(long)]
+        rootfs: PathBuf,
+        /// Network namespace path, e.g. /run/netns/roddare-web.
+        #[arg(long)]
+        netns_path: PathBuf,
+        /// DNS server address for the container's resolv.conf.
+        #[arg(long, default_value = "10.200.0.1")]
+        dns_server: String,
+        /// Command to run, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Observe one container's state (running / exited / missing).
+    State { service: String },
+    /// Remove one container and its bundle.
+    Rm { service: String },
+}
+
+#[derive(Subcommand)]
+enum ImageCmd {
+    /// Pull an image into the local store and print its rootfs path.
+    Pull {
+        /// Image reference, e.g. docker.io/library/alpine:latest.
+        reference: String,
+        /// Store directory for pulled images.
+        #[arg(long, default_value = "/var/lib/roddare/images")]
+        store: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetworkCmd {
+    /// Bring up the Machine bridge on its assigned subnet (idempotent).
+    BridgeUp {
+        /// This Machine's subnet index; its Instances live on 10.<index>.0/24.
+        #[arg(long)]
+        subnet_index: u8,
+    },
+    /// Allocate a namespace + address for one Service and print them as JSON.
+    InstanceUp {
+        /// Service name; also names its namespace and veth.
+        service: String,
+        /// This Machine's subnet index.
+        #[arg(long)]
+        subnet_index: u8,
+        /// State directory holding allocation records.
+        #[arg(long, default_value = "/var/lib/roddare")]
+        state_dir: PathBuf,
+    },
+    /// Tear down one Instance's network and free its address.
+    InstanceDown {
+        service: String,
+        #[arg(long, default_value = "/var/lib/roddare")]
+        state_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -93,7 +174,7 @@ enum ServiceCmd {
         #[arg(long = "constraint")]
         constraints: Vec<String>,
         /// Command for the container, after `--`.
-        #[arg(last = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// List Services.
@@ -141,9 +222,11 @@ async fn main() -> Result<()> {
                 machine: name,
                 coordinator: normalize_url(&coordinator_addr),
                 labels: parse_key_values(&labels)?,
+                state_dir: default_state_dir(),
             };
             // SIGTERM/SIGINT shut the Keeper down cleanly; its Instances keep
-            // running (ADR 0003) and a restarted Keeper adopts them by label.
+            // running (ADR 0003) and a restarted Keeper adopts them from its
+            // state dir.
             let keeper = application::keeper::run(cfg);
             tokio::select! {
                 res = keeper => res,
@@ -181,6 +264,72 @@ async fn main() -> Result<()> {
             MachineCmd::Label { machine, changes } => {
                 let (add, remove) = parse_label_changes(&changes)?;
                 client::machine_label(&cli.coordinator, &machine, add, remove).await
+            }
+        },
+        Cmd::Image { cmd } => match cmd {
+            ImageCmd::Pull { reference, store } => {
+                let rootfs = infra::image::pull(&reference, &store).await?;
+                println!("{}", rootfs.display());
+                Ok(())
+            }
+        },
+        Cmd::Network { cmd } => match cmd {
+            NetworkCmd::BridgeUp { subnet_index } => {
+                infra::network::ensure_bridge(subnet_index)?;
+                println!(
+                    "bridge {} up ({})",
+                    infra::network::BRIDGE_NAME,
+                    infra::network::gateway_for(subnet_index)
+                );
+                Ok(())
+            }
+            NetworkCmd::InstanceUp {
+                service,
+                subnet_index,
+                state_dir,
+            } => {
+                let net = infra::network::setup_instance(&service, &state_dir, subnet_index)?;
+                println!("{}", serde_json::to_string(&net)?);
+                Ok(())
+            }
+            NetworkCmd::InstanceDown { service, state_dir } => {
+                infra::network::teardown_instance(&service, &state_dir)?;
+                println!("instance '{service}' network removed");
+                Ok(())
+            }
+        },
+        Cmd::Container { cmd } => match cmd {
+            ContainerCmd::Run {
+                service,
+                rootfs,
+                netns_path,
+                dns_server,
+                command,
+            } => {
+                let spec = infra::container::ContainerSpec {
+                    service: &service,
+                    rootfs: &rootfs,
+                    command: if command.is_empty() {
+                        None
+                    } else {
+                        Some(&command)
+                    },
+                    env: &[],
+                    netns_path: &netns_path,
+                    dns_server: &dns_server,
+                };
+                infra::container::create_and_start(&spec)?;
+                println!("{:?}", infra::container::state(&service)?);
+                Ok(())
+            }
+            ContainerCmd::State { service } => {
+                println!("{:?}", infra::container::state(&service)?);
+                Ok(())
+            }
+            ContainerCmd::Rm { service } => {
+                infra::container::remove(&service)?;
+                println!("container '{service}' removed");
+                Ok(())
             }
         },
     }
@@ -227,9 +376,10 @@ async fn cmd_init(
         machine: name,
         coordinator: keeper_url,
         labels,
+        state_dir: default_state_dir(),
     });
     // SIGTERM/SIGINT shut the process down cleanly. Instances keep running
-    // (ADR 0003); a restarted Coordinator adopts them by label.
+    // (ADR 0003); a restarted Coordinator adopts them from its state dir.
     tokio::select! {
         res = server => res,
         res = keeper => res,
@@ -253,6 +403,14 @@ async fn shutdown_signal() {
         tokio::signal::ctrl_c().await.expect("listen for Ctrl-C");
     }
     eprintln!("roddare: shutting down on signal; Instances keep running");
+}
+
+/// Where this Machine keeps roddare's local state (image store, per-Instance
+/// records). Overridable with `RODDARE_STATE_DIR` for tests and unusual layouts.
+fn default_state_dir() -> PathBuf {
+    std::env::var("RODDARE_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/roddare"))
 }
 
 fn normalize_url(addr: &str) -> String {

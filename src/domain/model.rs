@@ -56,15 +56,34 @@ pub struct MachineRecord {
     pub name: String,
     /// Detected labels (`os`, `arch`) plus operator-set ones.
     pub labels: BTreeMap<String, String>,
+    /// The Machine's slice of the cluster subnet space: its Instances live on
+    /// `10.<subnet_index>.0/24` (ADR 0006). Assigned by the Coordinator when
+    /// the Machine joins and kept for its lifetime, so a rejoining Keeper gets
+    /// the same addresses back. `None` only before the first join completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_index: Option<u8>,
 }
 
-/// One DNS entry: a Service name mapped to the IP of its Machine.
+/// One DNS entry: a Service name mapped to the address its Instance listens on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsEntry {
     /// The Service name (without the `.roddare` suffix).
     pub name: String,
-    /// The Machine's IP address as a dotted-quad string.
+    /// The Instance's bridge IP as a dotted-quad string. Cluster-unique because
+    /// each Machine owns a disjoint /24 (ADR 0006), so this address routes from
+    /// any other Machine in the cluster.
     pub ip: String,
+}
+
+/// Another Machine a Keeper must be able to route to: which subnet, and the LAN
+/// address that subnet is reached through. Crosses the heartbeat boundary, so it
+/// serialises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingPeer {
+    /// The peer's subnet index; its Instances live on `10.<index>.0/24`.
+    pub subnet_index: u8,
+    /// The peer's LAN address, the next hop for that subnet.
+    pub lan_ip: String,
 }
 
 /// What an Instance is doing right now, as seen by its Keeper.
@@ -86,4 +105,9 @@ pub struct InstanceReport {
     pub restart_count: u32,
     #[serde(default)]
     pub last_exit_code: Option<i64>,
+    /// The Instance's bridge IP, reported once its network is wired up. This is
+    /// what DNS entries are built from (ADR 0006); `None` while the Instance is
+    /// still pulling or has no namespace yet.
+    #[serde(default)]
+    pub ip: Option<String>,
 }

@@ -20,7 +20,7 @@
 
 use super::keeper::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
-use crate::domain::{DnsEntry, InstanceReport, LabelConstraint, ServiceSpec};
+use crate::domain::{DnsEntry, InstanceReport, LabelConstraint, RoutingPeer, ServiceSpec};
 use anyhow::Result;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -72,27 +72,37 @@ impl CoordinatorAppService {
         self.save(&desired).await
     }
 
-    /// Record what a Machine's Keeper reports and hand back its full
-    /// assignment plus the cluster-wide DNS mapping (ADR 0001).
-    /// Returns `None` if the Machine has not joined.
+    /// Record what a Machine's Keeper reports and hand back its full assignment,
+    /// the cluster-wide DNS mapping (ADR 0001) and the routing facts it needs to
+    /// reach other Machines (ADR 0006). Returns `None` if the Machine has not
+    /// joined.
     pub async fn handle_heartbeat(
         &self,
         name: String,
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
-        ip: Option<String>,
-    ) -> Result<Option<(Vec<ServiceSpec>, Vec<DnsEntry>)>> {
+        lan_ip: Option<String>,
+    ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;
         if !desired.merge_detected_labels(&name, labels) {
             return Ok(None);
         }
         let services = desired.services_assigned_to(&name);
+        let subnet_index = desired.machines.get(&name).and_then(|m| m.subnet_index);
 
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
-        observed.record_heartbeat(name, instances, ip, now);
-        let dns_entries = observed.dns_entries(&desired);
-        Ok(Some((services, dns_entries)))
+        observed.record_heartbeat(name.clone(), instances, lan_ip, now);
+        let dns_entries = domain::dns_entries(&desired, &observed);
+        // Peers are computed after recording this heartbeat so a Machine that has
+        // just reported its LAN address becomes a route target immediately.
+        let peers = domain::routing_peers(&desired, &observed, &name);
+        Ok(Some(HeartbeatReply {
+            services,
+            dns_entries,
+            subnet_index,
+            peers,
+        }))
     }
 
     /// Add or remove operator-set labels on a Machine (domain:
@@ -186,9 +196,10 @@ impl CoordinatorAppService {
             .map(|name| MachineView {
                 name: name.clone(),
                 labels: desired.machines[name].labels.clone(),
-                heartbeat_age_secs: desired.heartbeat_age_secs(name, &observed, now),
-                stale: desired.machine_is_stale(name, &observed, now),
-                services: desired.service_names_on(name),
+                heartbeat_age_secs: observed.heartbeat_age_secs(name, now),
+                stale: observed.machine_is_stale(name, now),
+                services: desired.service_names_assigned_to(name),
+                subnet_index: desired.machines[name].subnet_index,
             })
             .collect()
     }
@@ -209,7 +220,7 @@ impl CoordinatorAppService {
         observed: &ObservedState,
     ) -> ServiceView {
         let spec = &desired.services[name].spec;
-        let state = match desired.service_status(name, observed) {
+        let state = match domain::service_status(desired, observed, name) {
             Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
             Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
@@ -220,7 +231,7 @@ impl CoordinatorAppService {
             None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
         // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = desired.restart_count(name, observed).unwrap_or(0);
+        let restarts = domain::restart_count(desired, observed, name).unwrap_or(0);
         ServiceView {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -265,6 +276,16 @@ pub enum ServiceStateView {
     Restarting { last_exit_code: Option<i64> },
 }
 
+/// Everything one heartbeat response carries back to its Keeper.
+pub struct HeartbeatReply {
+    pub services: Vec<ServiceSpec>,
+    pub dns_entries: Vec<DnsEntry>,
+    /// The requesting Machine's subnet index, if the Coordinator assigned one.
+    pub subnet_index: Option<u8>,
+    /// Other Machines to route to, with the LAN address each is reached through.
+    pub peers: Vec<RoutingPeer>,
+}
+
 /// What `machine ls` shows for one Machine.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MachineView {
@@ -275,6 +296,9 @@ pub struct MachineView {
     pub stale: bool,
     /// Names of Services assigned to this Machine.
     pub services: Vec<String>,
+    /// The Machine's slice of the cluster subnet space: its Instances live on
+    /// `10.<subnet_index>.0/24` (ADR 0006).
+    pub subnet_index: Option<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -361,23 +385,25 @@ async fn join(
     Ok(StatusCode::OK)
 }
 
-/// Reports the Machine's Instances and receives its full assignment plus DNS
-/// entries (ADR 0001).
+/// Reports the Machine's Instances and receives its full assignment, DNS entries
+/// and routing peers (ADR 0001, ADR 0006).
 async fn handle_heartbeat(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
-    let result = match c
-        .handle_heartbeat(name, req.labels, req.instances, req.ip)
+    let reply = match c
+        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip)
         .await?
     {
         Some(r) => r,
         None => return Err(ApiError::not_found("Machine has not joined")),
     };
     Ok(Json(HeartbeatResponse {
-        services: result.0,
-        dns_entries: result.1,
+        services: reply.services,
+        dns_entries: reply.dns_entries,
+        subnet_index: reply.subnet_index,
+        peers: reply.peers,
     }))
 }
 

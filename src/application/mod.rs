@@ -7,7 +7,10 @@
 //! - [`keeper`]: the Keeper role's application service — it heartbeats to the
 //!   Coordinator and executes reconciliation decisions against Docker.
 //!
-//! Everything here is orchestration; all cluster rules live in `domain/`.
+//! Everything here is orchestration; all cluster rules live in `domain/`, and
+//! all container-runtime mechanisms (image pull, network setup, execution) live
+//! in `infra/`. The Keeper calls into both: domain for decisions, infra for
+//! mechanism.
 
 pub mod coordinator;
 pub mod keeper;

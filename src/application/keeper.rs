@@ -4,26 +4,23 @@
 //!
 //! This is the Keeper role's application service, symmetric with
 //! [`super::coordinator`]: it owns concurrency and talks to the outside world
-//! (Docker via bollard, the Coordinator over HTTP), while every decision lives
-//! in the domain — what differs between assignment and reality in
-//! [`crate::domain::reconcile`], when an exited Instance comes back in
-//! [`crate::domain::restart`].
+//! (the Coordinator over HTTP; the Machine's image store, network stack and
+//! runc via [`crate::infra`]), while every decision lives in the domain — what
+//! differs between assignment and reality in [`crate::domain::reconcile`],
+//! when an exited Instance comes back in [`crate::domain::restart`].
 //!
 //! When the Coordinator is unreachable the Keeper changes nothing: running
 //! Instances keep running and keep being restarted as before (ADR 0003).
 
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
-use crate::domain::{DnsEntry, InstancePhase, InstanceReport, ServiceSpec};
+use crate::domain::{DnsEntry, InstancePhase, InstanceReport, RoutingPeer, ServiceSpec};
+use crate::infra::{container, dns, network};
 use anyhow::{Context, Result};
-use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum};
-use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptionsBuilder, ListContainersOptions,
-    RemoveContainerOptions,
-};
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +33,10 @@ pub struct Config {
     pub coordinator: String,
     /// Custom labels given at join time (`--label k=v`).
     pub labels: BTreeMap<String, String>,
+    /// Where this Machine keeps roddare's local state: the image store and
+    /// per-Instance records (network allocations, spec stamps). Defaults to
+    /// `/var/lib/roddare`; overridable for tests and unusual layouts.
+    pub state_dir: PathBuf,
 }
 
 #[derive(Default)]
@@ -44,49 +45,57 @@ struct KeeperState {
     assigned: Vec<ServiceSpec>,
     /// What each Instance is doing right now; sent at the next heartbeat.
     instances: HashMap<String, InstanceReport>,
-    /// The cluster-wide DNS mapping received from the Coordinator.
-    dns_entries: Vec<DnsEntry>,
+    /// This Machine's subnet index and the peers to route to, both learned from
+    /// the first heartbeat response (ADR 0006). `None` until one arrives: before
+    /// that the Keeper does not know which subnet its Instances belong on.
+    network: Option<MachineNetwork>,
+}
+
+/// The networking facts a Keeper learns from the Coordinator rather than
+/// discovering locally: which slice of the cluster subnet space is ours, and
+/// which Machines' slices are reachable through which LAN addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineNetwork {
+    subnet_index: u8,
+    peers: Vec<RoutingPeer>,
 }
 
 type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
 
 /// Runs forever: joins, then heartbeats and reconciles until the process dies.
 pub async fn run(cfg: Config) -> Result<()> {
-    let docker = bollard::Docker::connect_with_defaults().context(
-        "connecting to the Docker daemon (set DOCKER_HOST if the socket is not at the default path)",
-    )?;
-    let info = docker.info().await.context("reading Docker daemon info")?;
-    // Labels detected from the daemon. `os` comes from the kernel type, not
-    // the daemon's branding: a Linux Machine runs Container Services.
+    // Labels detected from the Machine itself. There is no daemon to ask any
+    // more; `os` comes from the kernel type via uname.
     let mut detected: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(os) = &info.os_type {
-        detected.insert("os".to_string(), os.to_lowercase());
-    }
-    if let Some(arch) = &info.architecture {
-        detected.insert("arch".to_string(), arch.clone());
-    }
+    detected.insert("os".to_string(), "linux".to_string());
+    detected.insert("arch".to_string(), detect_arch());
 
     let http = reqwest::Client::new();
     join(&http, &cfg, &detected).await?;
 
-    // Detect this Machine's IP address so the Coordinator can map Services to
-    // reachable addresses. We connect a UDP socket to a non-routable address
-    // to learn which local interface the network stack would use; no packet is
-    // actually sent.
-    let local_ip = detect_local_ip().await.unwrap_or_else(|| {
-        eprintln!("roddare: WARNING: could not detect local IP; DNS entries will be empty");
+    // Detect this Machine's LAN address so peers can route to its subnet (ADR
+    // 0006). We connect a UDP socket to a non-routable address to learn which
+    // local interface the network stack would use; no packet is actually sent.
+    let lan_ip = detect_lan_ip().await.unwrap_or_else(|| {
+        eprintln!(
+            "roddare: WARNING: could not detect LAN address; peers cannot route to this Machine"
+        );
         String::from("127.0.0.1")
     });
 
     eprintln!(
-        "roddare: Keeper for Machine '{}' joined {} (labels: {}, ip: {})",
+        "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ip: {})",
         cfg.machine,
         cfg.coordinator,
         format_labels(&detected),
-        local_ip
+        lan_ip
     );
 
     let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
+    // The cluster DNS mapping, written by the heartbeat task and read by the DNS
+    // responder. Separate from `shared` because the responder needs a
+    // synchronous read inside its packet handler.
+    let dns_entries: dns::Entries = Default::default();
 
     // Heartbeat task. It runs independently of reconciliation so a slow image
     // pull does not make the Machine look stale.
@@ -96,13 +105,15 @@ pub async fn run(cfg: Config) -> Result<()> {
             machine: cfg.machine.clone(),
             coordinator: cfg.coordinator.clone(),
             labels: BTreeMap::new(),
+            state_dir: cfg.state_dir.clone(),
         };
         let detected = detected.clone();
         let shared = shared.clone();
-        let local_ip = local_ip.clone();
+        let lan_ip = lan_ip.clone();
+        let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
             loop {
-                heartbeat_once(&http, &cfg, &detected, &shared, &local_ip).await;
+                heartbeat_once(&http, &cfg, &detected, &shared, &lan_ip, &dns_entries).await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
         });
@@ -115,11 +126,20 @@ pub async fn run(cfg: Config) -> Result<()> {
     // legitimately has an empty assignment; the flag below distinguishes
     // "haven't heard yet" from "heard: run nothing".
     let keeper = Keeper {
-        docker,
-        machine: cfg.machine,
+        machine: cfg.machine.clone(),
+        state_dir: cfg.state_dir.clone(),
     };
+    // The bridge cannot come up before the first heartbeat: the Coordinator is
+    // what assigns this Machine its subnet index (ADR 0006). Reconciliation
+    // applies the network as soon as that arrives, and again whenever the peer
+    // list changes.
     let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
     let mut first_heartbeat_done = false;
+    // What the host's routing table and NAT rules were last built from. Reconcile
+    // only touches them when this differs from what the Coordinator now says, so
+    // a steady cluster runs no iptables commands at all.
+    let mut applied_network: Option<MachineNetwork> = None;
+    let mut dns_started = false;
     loop {
         if !first_heartbeat_done {
             let heard = {
@@ -133,6 +153,27 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
             first_heartbeat_done = true;
         }
+        if let Err(e) = keeper.apply_network(&shared, &mut applied_network).await {
+            eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
+        }
+        // The responder binds the bridge gateway, which only exists once
+        // `apply_network` has brought the bridge up, so it starts after — and
+        // only once, since the subnet index is stable for the Machine's life.
+        if !dns_started {
+            let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
+            if let Some(index) = index {
+                let bind: IpAddr = network::gateway_for(index)
+                    .parse()
+                    .context("bridge gateway address is not an IP")?;
+                let entries = dns_entries.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = dns::serve(bind, entries).await {
+                        eprintln!("roddare: DNS responder on {bind}:53 stopped: {e:#}");
+                    }
+                });
+                dns_started = true;
+            }
+        }
         if let Err(e) = keeper.reconcile(&shared, &mut trackers).await {
             eprintln!("roddare: reconcile error on {}: {e:#}", keeper.machine);
         }
@@ -145,13 +186,14 @@ async fn heartbeat_once(
     cfg: &Config,
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
-    local_ip: &str,
+    lan_ip: &str,
+    dns_entries: &dns::Entries,
 ) {
     let reports = shared.lock().await.instances.values().cloned().collect();
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
-        ip: Some(local_ip.to_string()),
+        lan_ip: Some(lan_ip.to_string()),
     };
     let url = format!(
         "{}/api/v1/machines/{}/heartbeat",
@@ -165,11 +207,25 @@ async fn heartbeat_once(
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
             Ok(HeartbeatResponse {
                 services,
-                dns_entries,
+                dns_entries: entries,
+                subnet_index,
+                peers,
             }) => {
+                // Replace the responder's mapping in one go: it is sent in full
+                // every heartbeat, so a missed response is harmless (ADR 0001).
+                *dns_entries.write().unwrap() =
+                    entries.into_iter().map(|e| (e.name, e.ip)).collect();
                 let mut state = shared.lock().await;
                 state.assigned = services;
-                state.dns_entries = dns_entries;
+                // The subnet index arrives with every heartbeat but is assigned
+                // once at join, so this only ever fills in the first time; the
+                // peer list does change as Machines join and report IPs.
+                if let Some(index) = subnet_index {
+                    state.network = Some(MachineNetwork {
+                        subnet_index: index,
+                        peers,
+                    });
+                }
             }
             Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
         },
@@ -222,13 +278,13 @@ fn format_labels(labels: &BTreeMap<String, String>) -> String {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
-    /// Labels detected from the Docker daemon (`os`, `arch`). Operator-set
+    /// Labels detected from the kernel (`os`, `arch`). Operator-set
     /// labels are not sent here, so they survive across heartbeats.
     pub labels: BTreeMap<String, String>,
     pub instances: Vec<InstanceReport>,
-    /// This Machine's IP address as seen by the Coordinator.
-    #[serde(default)]
-    pub ip: Option<String>,
+    /// This Machine's LAN address, as detected by its Keeper.
+    #[serde(default, alias = "ip")]
+    pub lan_ip: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -243,23 +299,83 @@ pub struct JoinRequest {
 pub struct HeartbeatResponse {
     /// Every Service assigned to the Machine, in full (ADR 0001).
     pub services: Vec<ServiceSpec>,
-    /// The cluster-wide DNS mapping: every running Service → its Machine's IP.
-    /// Sent in full on every heartbeat so a missed response is
+    /// The cluster-wide DNS mapping: every running Service → its Instance's
+    /// bridge IP. Sent in full on every heartbeat so a missed response is
     /// harmless.
     #[serde(default)]
     pub dns_entries: Vec<DnsEntry>,
+    /// This Machine's subnet index, assigned when it joined (ADR 0006). Absent
+    /// only if the Coordinator could not hand out one.
+    #[serde(default)]
+    pub subnet_index: Option<u8>,
+    /// The other Machines whose subnets must be routed to, and the LAN address
+    /// each is reached through. Sent in full so a Machine that joins or changes
+    /// its LAN IP is picked up without any push from the Coordinator.
+    #[serde(default)]
+    pub peers: Vec<RoutingPeer>,
 }
 
 // ---- Reconciliation --------------------------------------------------------
 
 struct Keeper {
-    docker: bollard::Docker,
     machine: String,
+    state_dir: PathBuf,
 }
 
 impl Keeper {
+    /// Bring the host's networking in line with what the Coordinator reports:
+    /// this Machine's bridge on its assigned subnet, a route to every peer's
+    /// subnet, and NAT that leaves cluster traffic alone (ADR 0006).
+    ///
+    /// Runs before reconciliation so an Instance is never created onto a bridge
+    /// that does not exist yet or a route that is missing. Does nothing until the
+    /// first heartbeat has supplied a subnet index — the Coordinator, not the
+    /// Machine, decides which slice of the subnet space is ours.
+    async fn apply_network(
+        &self,
+        shared: &SharedKeeperState,
+        applied: &mut Option<MachineNetwork>,
+    ) -> Result<()> {
+        let current = shared.lock().await.network.clone();
+        let Some(network) = current else {
+            return Ok(());
+        };
+        if applied.as_ref() == Some(&network) {
+            return Ok(());
+        }
+
+        network::ensure_bridge(network.subnet_index)
+            .with_context(|| format!("bringing up bridge on subnet {}", network.subnet_index))?;
+        for peer in &network.peers {
+            network::ensure_route(peer).with_context(|| {
+                format!(
+                    "routing {} via {}",
+                    network::subnet_cidr(peer.subnet_index),
+                    peer.lan_ip
+                )
+            })?;
+        }
+        network::ensure_nat(network.subnet_index, &network.peers)
+            .with_context(|| format!("configuring NAT for subnet {}", network.subnet_index))?;
+        network::ensure_dns_reachable(network.subnet_index).with_context(|| {
+            format!(
+                "allowing Instances to reach the DNS responder on subnet {}",
+                network.subnet_index
+            )
+        })?;
+
+        eprintln!(
+            "roddare: {} networking applied (subnet {}, {} peer(s))",
+            self.machine,
+            network.subnet_index,
+            network.peers.len()
+        );
+        *applied = Some(network);
+        Ok(())
+    }
+
     /// One reconciliation pass (ADR 0002): ask the domain what differs between
-    /// assignment and reality, then execute those decisions against Docker.
+    /// assignment and reality, then execute those decisions against runc.
     async fn reconcile(
         &self,
         shared: &SharedKeeperState,
@@ -267,87 +383,43 @@ impl Keeper {
     ) -> Result<()> {
         let assigned = shared.lock().await.assigned.clone();
 
-        // Only containers carrying this Machine's label are ever touched; a
-        // restarted Keeper adopts them instead of recreating them (ADR 0003).
-        let mut filters = HashMap::new();
-        filters.insert(
-            "label".to_string(),
-            vec![format!("roddare.machine={}", self.machine)],
-        );
-        let opts = ListContainersOptions {
-            all: true,
-            filters: Some(filters),
-            ..Default::default()
-        };
-        let containers = self.docker.list_containers(Some(opts)).await?;
-
-        // What we observe: each Service's container and the spec it was built
-        // from. Containers without a service label are not ours to judge.
-        let mut observed: BTreeMap<String, String> = BTreeMap::new();
-        for c in &containers {
-            let Some(labels) = &c.labels else { continue };
-            let Some(svc_name) = labels.get("roddare.service") else {
-                continue;
-            };
-            if labels
-                .get("roddare.machine")
-                .is_some_and(|m| m != &self.machine)
-            {
-                continue;
-            }
-            observed.insert(
-                svc_name.clone(),
-                labels.get("roddare.spec").cloned().unwrap_or_default(),
-            );
-        }
+        // What we observe: every Service this Machine has a record for, with
+        // the spec JSON stamped when its Instance was created. The records live
+        // in the state dir, so a restarted Keeper adopts existing Instances
+        // instead of recreating them (ADR 0003) — same principle as the old
+        // Docker label scan, different source of truth.
+        let observed = self.observed_specs()?;
 
         // The decision (domain), then its execution.
         let decisions = reconcile::decide(&assigned, &observed);
-        for c in &containers {
-            let Some(labels) = &c.labels else { continue };
-            let Some(svc_name) = labels.get("roddare.service") else {
-                continue;
-            };
-            if labels
-                .get("roddare.machine")
-                .is_some_and(|m| m != &self.machine)
-            {
-                continue;
-            }
-            let container_id = c.id.clone().context("container without id")?;
-
-            match decisions.get(svc_name.as_str()) {
-                Some(Decision::Remove) => {
-                    // No longer assigned: remove the Instance.
+        for (svc_name, decision) in &decisions {
+            match decision {
+                Decision::Remove => {
                     eprintln!(
                         "roddare: removing Instance of '{svc_name}' from {}",
                         self.machine
                     );
-                    self.remove_instance(&container_id).await?;
+                    self.remove_instance(svc_name)?;
                     trackers.remove(svc_name);
                 }
-                Some(Decision::Replace(spec)) => {
+                Decision::Replace(spec) => {
                     // The Service changed: replace the Instance (story 20).
                     eprintln!(
                         "roddare: replacing Instance of '{svc_name}' on {}",
                         self.machine
                     );
-                    let _ = self.remove_instance(&container_id).await;
+                    let _ = self.remove_instance(svc_name);
                     trackers.remove(svc_name);
                     self.create_instance(spec, shared, trackers).await?;
                 }
-                // Keep (or a container the domain did not judge): act on its state.
-                _ => {
-                    self.tend_running_instance(c, &container_id, svc_name, shared, trackers)
+                Decision::Create(spec) => {
+                    self.create_instance(spec, shared, trackers).await?;
+                }
+                // Keep: act on its state below.
+                Decision::Keep => {
+                    self.tend_running_instance(svc_name, shared, trackers)
                         .await?;
                 }
-            }
-        }
-
-        // Assigned Services without an Instance: create one.
-        for decision in decisions.values() {
-            if let Decision::Create(spec) = decision {
-                self.create_instance(spec, shared, trackers).await?;
             }
         }
 
@@ -360,19 +432,40 @@ impl Keeper {
         Ok(())
     }
 
+    /// Every Service with a record in this Machine's state dir, mapped to the
+    /// spec JSON stamped on its Instance. A missing stamp counts as an empty
+    /// string, so the domain replaces rather than keeps (reconcile.rs docs).
+    fn observed_specs(&self) -> Result<BTreeMap<String, String>> {
+        let mut observed = BTreeMap::new();
+        let dir = self.state_dir.join("instances");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(observed),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Only directories named as Services count; skip stray files.
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let stamp = std::fs::read_to_string(entry.path().join("spec.json")).unwrap_or_default();
+            observed.insert(name, stamp);
+        }
+        Ok(observed)
+    }
+
     /// Report and tend one Instance that matches its assignment: restart it if
-    /// the back-off allows (domain: [`RestartTracker`]), otherwise leave Docker
-    /// to it.
+    /// the back-off allows (domain: [`RestartTracker`]), otherwise leave runc to
+    /// it. State comes from `runc list`, so this works across Keeper restarts.
     async fn tend_running_instance(
         &self,
-        c: &bollard::models::ContainerSummary,
-        container_id: &str,
         svc_name: &str,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
-        match c.state.as_ref() {
-            Some(ContainerSummaryStateEnum::RUNNING) => {
+        match container::state(svc_name)? {
+            container::ContainerState::Running => {
                 let tracker = trackers.entry(svc_name.to_string()).or_default();
                 let action = tracker.observe_running(Instant::now());
                 if action == RestartAction::Stable {
@@ -390,131 +483,178 @@ impl Keeper {
                 )
                 .await;
             }
-            Some(ContainerSummaryStateEnum::EXITED)
-            | Some(ContainerSummaryStateEnum::CREATED)
-            | Some(ContainerSummaryStateEnum::DEAD) => {
-                let exit_code =
-                    if matches!(c.state.as_ref(), Some(ContainerSummaryStateEnum::EXITED)) {
-                        self.exit_code(container_id).await
-                    } else {
-                        None
-                    };
+            container::ContainerState::Exited => {
+                // runc does not persist exit codes (see infra::container docs),
+                // so the report carries none; restart accounting still works.
+                let attempts = {
+                    let tracker = trackers.entry(svc_name.to_string()).or_default();
+                    match tracker.observe_exited(Instant::now()) {
+                        RestartAction::Restart => {
+                            eprintln!(
+                                "roddare: restarting Instance of '{svc_name}' on {} (attempt {})",
+                                self.machine,
+                                tracker.attempts() + 1
+                            );
+                            // runc has no in-place restart of a stopped container's
+                            // init process; remove and create anew. The network
+                            // namespace and address are reused, so callers' DNS
+                            // entries do not flap.
+                            tracker.record_restart();
+                            let attempts = tracker.attempts();
+                            let spec = self.assigned_spec(svc_name, shared).await;
+                            if let Some(spec) = spec {
+                                container::remove(svc_name)?;
+                                // create_instance takes &mut trackers; the
+                                // entry borrow above must end first.
+                                self.create_instance(&spec, shared, trackers).await?;
+                            }
+                            attempts
+                        }
+                        RestartAction::WaitingBackoff { .. } => {
+                            trackers.get(svc_name).map(|t| t.attempts()).unwrap_or(0)
+                        }
+                        RestartAction::Stable | RestartAction::RunningUnstable => {
+                            unreachable!("observe_exited never reports running actions")
+                        }
+                    }
+                };
+                self.report(shared, svc_name, InstancePhase::Exited, attempts, None)
+                    .await;
+            }
+            container::ContainerState::Missing => {
+                // The record says we own this Service but runc has no trace of
+                // it (state wiped, or a crash between create and stamp). Treat
+                // as exited so the back-off policy decides when to rebuild.
                 let tracker = trackers.entry(svc_name.to_string()).or_default();
-                let now = Instant::now();
-                match tracker.observe_exited(now) {
-                    RestartAction::Restart => {
-                        eprintln!(
-                            "roddare: restarting Instance of '{svc_name}' on {} (attempt {})",
-                            self.machine,
-                            tracker.attempts() + 1
-                        );
-                        self.docker.start_container(container_id, None).await?;
-                        tracker.record_restart();
-                    }
-                    RestartAction::WaitingBackoff { .. } => {}
-                    RestartAction::Stable | RestartAction::RunningUnstable => {
-                        unreachable!("observe_exited never reports running actions")
-                    }
-                }
                 self.report(
                     shared,
                     svc_name,
                     InstancePhase::Exited,
                     tracker.attempts(),
-                    exit_code,
+                    None,
                 )
                 .await;
             }
-            // paused / restarting / stopping: leave alone.
-            _ => {}
         }
         Ok(())
     }
 
-    /// Pull the image if needed, then create and start the Instance.
+    /// This Machine's subnet index, as the Coordinator assigned it. `Err` until
+    /// the first heartbeat response arrives: the index is not discoverable
+    /// locally, so nothing may be wired up before then (ADR 0006).
+    async fn subnet_index(&self, shared: &SharedKeeperState) -> Result<u8> {
+        shared
+            .lock()
+            .await
+            .network
+            .as_ref()
+            .map(|n| n.subnet_index)
+            .context("no subnet index from the Coordinator yet")
+    }
+
+    /// The assigned spec for one Service, if the last heartbeat still assigns it.
+    async fn assigned_spec(
+        &self,
+        svc_name: &str,
+        shared: &SharedKeeperState,
+    ) -> Option<ServiceSpec> {
+        shared
+            .lock()
+            .await
+            .assigned
+            .iter()
+            .find(|s| s.name == svc_name)
+            .cloned()
+    }
+
+    /// Pull the image if needed, wire up the Instance's network namespace,
+    /// then create and start the container via runc. Stamps the spec into the
+    /// state dir so the next reconciliation (or a restarted Keeper) can adopt
+    /// this Instance instead of recreating it (ADR 0003).
     async fn create_instance(
         &self,
         spec: &ServiceSpec,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
-        let no_options: Option<bollard::query_parameters::InspectImageOptions> = None;
-        if self
-            .docker
-            .inspect_image(&spec.image, no_options)
-            .await
-            .is_err()
-        {
-            self.report(shared, &spec.name, InstancePhase::Pulling, 0, None)
-                .await;
-            eprintln!(
-                "roddare: pulling image {} for '{}/{}'",
-                spec.image, self.machine, spec.name
-            );
-            pull_image(&self.docker, &spec.image).await?;
-        }
+        let store = self.state_dir.join("images");
 
-        let mut labels = HashMap::new();
-        labels.insert("roddare.machine".to_string(), self.machine.clone());
-        labels.insert("roddare.service".to_string(), spec.name.clone());
-        labels.insert("roddare.spec".to_string(), spec.spec_json());
-        let body = ContainerCreateBody {
-            image: Some(spec.image.clone()),
-            cmd: spec.command.clone(),
-            env: if spec.env.is_empty() {
-                None
-            } else {
-                Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect())
-            },
-            labels: Some(labels),
-            // No restart policy: deciding when to restart is the Keeper's job (ADR 0002).
-            ..Default::default()
-        };
-        let container_name = format!("roddare-{}", spec.name);
+        // Pull is a no-op when the digest is already in the store (image.rs),
+        // so calling it unconditionally keeps this simple; report Pulling only
+        // when extraction actually happens, which image.rs signals by taking
+        // longer than the resolve-and-skip path. Simpler still: always report
+        // Pulling before the call — a skipped pull is instant and the phase is
+        // overwritten on the next observation.
+        self.report(shared, &spec.name, InstancePhase::Pulling, 0, None)
+            .await;
         eprintln!(
-            "roddare: creating Instance '{}' on {}",
-            spec.name, self.machine
+            "roddare: ensuring image {} for '{}/{}'",
+            spec.image, self.machine, spec.name
         );
-        self.docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(container_name.clone()),
-                    ..Default::default()
-                }),
-                body,
+        let rootfs = crate::infra::image::pull(&spec.image, &store).await?;
+
+        // Network namespace + address on this Machine's subnet. Reused across
+        // restarts of the same Service (network.rs keeps allocations stable), so
+        // DNS entries do not flap when an Instance is rebuilt.
+        let subnet_index = self.subnet_index(shared).await.with_context(|| {
+            format!(
+                "cannot wire up '{}/{}': the Coordinator has not assigned this Machine a subnet yet",
+                self.machine, spec.name
             )
-            .await?;
-        self.docker.start_container(&container_name, None).await?;
+        })?;
+        let net = network::setup_instance(&spec.name, &self.state_dir, subnet_index)?;
+        let netns_path = PathBuf::from("/run/netns").join(&net.netns);
+
+        eprintln!(
+            "roddare: creating Instance '{}' on {} ({})",
+            spec.name, self.machine, net.ip
+        );
+        let env: Vec<(String, String)> = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let container_spec = container::ContainerSpec {
+            service: &spec.name,
+            rootfs: &rootfs,
+            command: spec.command.as_deref(),
+            env: &env,
+            netns_path: &netns_path,
+            // The in-Machine DNS proxy replaces this once it exists; until then
+            // the bridge gateway is a placeholder that resolves nothing.
+            dns_server: &network::gateway_for(subnet_index),
+        };
+        container::create_and_start(&container_spec)?;
+
+        // Stamp the spec so reconcile sees this Instance as matching next time.
+        let instance_dir = self.state_dir.join("instances").join(&spec.name);
+        std::fs::create_dir_all(&instance_dir)
+            .with_context(|| format!("creating {}", instance_dir.display()))?;
+        std::fs::write(instance_dir.join("spec.json"), spec.spec_json())
+            .with_context(|| format!("stamping spec in {}", instance_dir.display()))?;
 
         let tracker = trackers.entry(spec.name.clone()).or_default();
         tracker.record_created();
         Ok(())
     }
 
-    async fn remove_instance(&self, container_id: &str) -> Result<()> {
-        // Ignore "not running"; force covers a container that refuses to stop.
-        let _ = self.docker.stop_container(container_id, None).await;
-        self.docker
-            .remove_container(
-                container_id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await?;
+    /// Remove one Instance: its container, its bundle, and its network
+    /// namespace + allocation. The image store is untouched (shared).
+    fn remove_instance(&self, svc_name: &str) -> Result<()> {
+        container::remove(svc_name)?;
+        network::teardown_instance(svc_name, &self.state_dir)?;
+        let instance_dir = self.state_dir.join("instances").join(svc_name);
+        if instance_dir.exists() {
+            std::fs::remove_dir_all(&instance_dir)
+                .with_context(|| format!("removing {}", instance_dir.display()))?;
+        }
         Ok(())
     }
 
-    async fn exit_code(&self, container_id: &str) -> Option<i64> {
-        self.docker
-            .inspect_container(container_id, None)
-            .await
-            .ok()?
-            .state
-            .and_then(|s| s.exit_code)
-    }
-
+    /// Record what one Instance is doing, for the next heartbeat. The bridge IP
+    /// is looked up rather than passed in: it lives in the network allocation
+    /// file, which is the same source `setup_instance` draws from, so a report
+    /// can never disagree with the address actually wired up (ADR 0006).
     async fn report(
         &self,
         shared: &SharedKeeperState,
@@ -523,6 +663,7 @@ impl Keeper {
         restart_count: u32,
         last_exit_code: Option<i64>,
     ) {
+        let ip = network::instance_ip(service, &self.state_dir);
         let mut s = shared.lock().await;
         s.instances.insert(
             service.to_string(),
@@ -531,46 +672,34 @@ impl Keeper {
                 phase,
                 restart_count,
                 last_exit_code,
+                ip,
             },
         );
     }
 }
 
-// ---- Image pulling ---------------------------------------------------------
+// ---- Machine facts ----------------------------------------------------------
 
-async fn pull_image(docker: &bollard::Docker, image: &str) -> Result<()> {
-    let (from, tag) = split_image_ref(image);
-    let mut builder = CreateImageOptionsBuilder::default().from_image(&from);
-    if let Some(tag) = &tag {
-        builder = builder.tag(tag);
-    }
-    let mut stream = docker.create_image(Some(builder.build()), None, None);
-    while let Some(item) = stream.next().await {
-        item?;
-    }
-    Ok(())
+/// This Machine's CPU architecture, as `uname -m` reports it. The old code got
+/// this from the Docker daemon; with no daemon there is nothing to ask but the
+/// kernel.
+fn detect_arch() -> String {
+    std::process::Command::new("uname")
+        .arg("-m")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        // No normalisation (x86_64 vs amd64): placement constraints compare
+        // label values for equality, and both sides come from this same path.
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Split `repo:tag` for the pull API. Digests and untagged refs pass through;
-/// a colon before the last slash is a registry port, not a tag separator.
-fn split_image_ref(image: &str) -> (String, Option<String>) {
-    if image.contains('@') {
-        return (image.to_string(), None);
-    }
-    let last_slash = image.rfind('/');
-    match image.rfind(':') {
-        Some(i) if last_slash.is_none_or(|s| i > s) => {
-            (image[..i].to_string(), Some(image[i + 1..].to_string()))
-        }
-        _ => (image.to_string(), None),
-    }
-}
+// ---- LAN address detection ------------------------------------------------
 
-// ---- Local IP detection ----------------------------------------------------
-
-/// Detect this Machine's primary outbound IP by connecting a UDP socket to a
+/// Detect this Machine's LAN address by connecting a UDP socket to a
 /// non-routable address. No packet is sent; the OS picks the source interface.
-async fn detect_local_ip() -> Option<String> {
+async fn detect_lan_ip() -> Option<String> {
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect("8.8.8.8:80").await.ok()?;
     let addr = socket.local_addr().ok()?;
@@ -582,26 +711,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_refs_split_into_repo_and_tag() {
-        assert_eq!(split_image_ref("nginx"), ("nginx".into(), None));
-        assert_eq!(
-            split_image_ref("nginx:alpine"),
-            ("nginx".into(), Some("alpine".into()))
-        );
-        assert_eq!(
-            split_image_ref("registry.example.com:5000/team/app:v2"),
-            (
-                "registry.example.com:5000/team/app".into(),
-                Some("v2".into())
-            )
-        );
-        assert_eq!(
-            split_image_ref("localhost:5000/img"),
-            ("localhost:5000/img".into(), None)
-        );
-        assert_eq!(
-            split_image_ref("nginx@sha256:abc123"),
-            ("nginx@sha256:abc123".into(), None)
+    fn detect_arch_returns_something() {
+        // Whatever the host reports, it must not be empty or panic; placement
+        // only compares these values for equality.
+        let arch = detect_arch();
+        assert!(!arch.is_empty());
+        assert_ne!(
+            arch, "unknown",
+            "uname -m should work on any supported Machine"
         );
     }
 }
