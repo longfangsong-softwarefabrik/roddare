@@ -202,7 +202,13 @@ impl Keeper {
                 )
                 .await;
             }
-            container::ContainerState::Exited => {
+            container::ContainerState::Exited | container::ContainerState::Missing => {
+                // Both are "nothing is running": exited on its own, or runc has
+                // no trace of it at all (its /run records wiped by a reboot, or
+                // a crash between create and stamp). The restart policy decides
+                // when to rebuild either way; `remove` is best-effort, so it is
+                // also the clean-up for a Missing container.
+                //
                 // runc does not persist exit codes (see infra::container docs),
                 // so the report carries none; restart accounting still works.
                 let attempts = {
@@ -239,20 +245,6 @@ impl Keeper {
                 };
                 self.report(shared, svc_name, InstancePhase::Exited, attempts, None)
                     .await;
-            }
-            container::ContainerState::Missing => {
-                // The record says we own this Service but runc has no trace of
-                // it (state wiped, or a crash between create and stamp). Treat
-                // as exited so the back-off policy decides when to rebuild.
-                let tracker = trackers.entry(svc_name.to_string()).or_default();
-                self.report(
-                    shared,
-                    svc_name,
-                    InstancePhase::Exited,
-                    tracker.attempts(),
-                    None,
-                )
-                .await;
             }
         }
         Ok(())

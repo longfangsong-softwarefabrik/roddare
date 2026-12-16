@@ -77,6 +77,12 @@ impl RestartTracker {
     pub fn observe_exited(&mut self, now: Instant) -> RestartAction {
         match &self.stage {
             Some(Stage::WaitingBackoff(until)) if now >= *until => RestartAction::Restart,
+            // Already waiting: the deadline stays where it was. Pushing it out
+            // on every observation would never let it expire — the Keeper
+            // observes far more often than the back-off is long.
+            Some(Stage::WaitingBackoff(until)) => RestartAction::WaitingBackoff {
+                delay: *until - now,
+            },
             _ => {
                 // A new failure (or a first sight of an exited container):
                 // schedule the restart with back-off.
@@ -138,11 +144,12 @@ mod tests {
                 delay: Duration::from_secs(1)
             }
         );
-        // Still within the back-off window: wait (the scheduled delay is unchanged).
+        // Still within the back-off window: wait, and the deadline does not
+        // move (the remaining wait shrinks).
         assert_eq!(
             tracker.observe_exited(now + Duration::from_millis(500)),
             RestartAction::WaitingBackoff {
-                delay: Duration::from_secs(1)
+                delay: Duration::from_millis(500)
             }
         );
         // Back-off expired: restart.
@@ -165,6 +172,31 @@ mod tests {
             tracker.observe_exited(later + Duration::from_secs(2)),
             RestartAction::Restart
         );
+    }
+
+    #[test]
+    fn observing_often_does_not_postpone_the_restart() {
+        // The Keeper observes every second while the back-off is longer than
+        // that; each observation must not push the deadline out again, or the
+        // restart never happens.
+        let mut tracker = RestartTracker::default();
+        let now = Instant::now();
+        tracker.record_restart();
+        tracker.record_restart();
+        assert_eq!(
+            tracker.observe_exited(now),
+            RestartAction::WaitingBackoff {
+                delay: Duration::from_secs(4)
+            }
+        );
+        let mut restarted = false;
+        for secs in 1..=4 {
+            if tracker.observe_exited(now + Duration::from_secs(secs)) == RestartAction::Restart {
+                restarted = true;
+                assert_eq!(secs, 4, "restart came at the wrong second");
+            }
+        }
+        assert!(restarted, "the back-off never expired");
     }
 
     #[test]
