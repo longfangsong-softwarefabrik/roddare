@@ -463,6 +463,12 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
         // Refuse anything that could write outside the rootfs: absolute paths,
         // parent traversal, and drive-letter-style components.
         let safe_path = sanitize_entry_path(&path)?;
+        // An entry naming the archive root itself (`.` or `./`, which real
+        // layers carry): the rootfs directory is already there, so there is
+        // nothing to unpack.
+        if safe_path.as_os_str().is_empty() {
+            continue;
+        }
         let dest = target.join(&safe_path);
 
         if let Some(parent) = safe_path.parent() {
@@ -485,6 +491,9 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
                     // resolve it against `target` (the rootfs), not the link's
                     // own directory.
                     let link_source = sanitize_entry_path(&link_target)?;
+                    if link_source.as_os_str().is_empty() {
+                        bail!("hard link to the archive root: {}", safe_path.display());
+                    }
                     std::fs::remove_file(&dest).ok();
                     std::fs::hard_link(target.join(&link_source), &dest).with_context(|| {
                         format!(
@@ -514,9 +523,12 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
 /// Validate a tar entry path and return it relative to the rootfs.
 ///
 /// Rejects absolute paths, `..` components, and anything that is not plain
-/// UTF-8/ASCII-safe enough to join onto the target. Whiteout files (`.wh.*`)
-/// are kept as-is: with sequential extraction they are inert, and dropping them
-/// silently would hide a real overlay-semantics gap we want to see later.
+/// UTF-8/ASCII-safe enough to join onto the target. An entry that collapses to
+/// nothing (`.`, `./`) is the archive root and comes back empty; the caller
+/// skips it, since the rootfs directory already exists. Whiteout files
+/// (`.wh.*`) are kept as-is: with sequential extraction they are inert, and
+/// dropping them silently would hide a real overlay-semantics gap we want to
+/// see later.
 fn sanitize_entry_path(path: &Path) -> Result<PathBuf> {
     let mut cleaned = PathBuf::new();
     for component in path.components() {
@@ -529,9 +541,6 @@ fn sanitize_entry_path(path: &Path) -> Result<PathBuf> {
                 bail!("refusing tar entry with unsafe path: {}", path.display())
             }
         }
-    }
-    if cleaned.as_os_str().is_empty() {
-        bail!("tar entry resolved to an empty path");
     }
     Ok(cleaned)
 }
@@ -614,9 +623,59 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_rejects_empty_result() {
-        assert!(sanitize_entry_path(Path::new(".")).is_err());
-        assert!(sanitize_entry_path(Path::new("./")).is_err());
+    fn sanitize_collapses_the_archive_root_to_nothing() {
+        // Real layers carry a `.`/`./` entry for the root; it names the rootfs
+        // itself, which is already there, so the caller skips it.
+        assert!(
+            sanitize_entry_path(Path::new("."))
+                .unwrap()
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(
+            sanitize_entry_path(Path::new("./"))
+                .unwrap()
+                .as_os_str()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn extract_layer_skips_a_root_entry_and_unpacks_the_rest() {
+        // A layer like the ones real images ship: a `./` entry followed by the
+        // files. The root entry must not fail the extraction.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut root = tar::Header::new_gnu();
+            root.set_entry_type(tar::EntryType::Directory);
+            root.set_size(0);
+            root.set_mode(0o755);
+            root.set_cksum();
+            builder
+                .append_data(&mut root, "./", std::io::empty())
+                .unwrap();
+            let data = b"hi";
+            let mut file = tar::Header::new_gnu();
+            file.set_size(data.len() as u64);
+            file.set_mode(0o644);
+            file.set_cksum();
+            builder
+                .append_data(&mut file, "./etc/probe", &data[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let target = temp_store("extract-root-entry");
+        std::fs::create_dir_all(&target).unwrap();
+        // Layers arrive gzipped.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        extract_layer(&gz.finish().unwrap(), &target).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("etc/probe")).unwrap(),
+            b"hi".to_vec()
+        );
+        std::fs::remove_dir_all(&target).unwrap();
     }
 
     #[test]
