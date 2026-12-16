@@ -140,6 +140,12 @@ pub struct Image {
 /// and the existing rootfs and config are returned.
 pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     let reference = Reference::try_from(image_ref).context("parsing image reference")?;
+    // The marker names the reference in its canonical form, because that is
+    // what the lookup below compares: the operator writing `alpine` and
+    // `docker.io/library/alpine:latest` is asking for the same image, and a
+    // marker in the operator's own spelling would never match either lookup,
+    // so every reconcile would re-pull the image.
+    let marker = reference.to_string();
     let client = Client::new(Default::default());
 
     // Resolve the digest first so we can skip a re-pull cheaply. A HEAD-style
@@ -152,7 +158,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     // them would re-pull forever. Each extracted directory therefore carries a
     // marker file naming the reference it was pulled for; if any directory in
     // the store matches this reference, we are done.
-    if let Some(dir) = find_for_reference(store_dir, &reference.to_string()) {
+    if let Some(dir) = find_for_reference(store_dir, &marker) {
         return Ok(Image {
             rootfs: dir.join("rootfs"),
             config: stored_config(&dir)?,
@@ -246,7 +252,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     if dir.join("roddare.reference").exists() {
         std::fs::remove_dir_all(&tmp)
             .with_context(|| format!("discarding staging directory {}", tmp.display()))?;
-        std::fs::write(dir.join("roddare.reference"), image_ref)
+        std::fs::write(dir.join("roddare.reference"), &marker)
             .with_context(|| format!("writing reference marker in {}", dir.display()))?;
         // The published directory is the same digest, so the config we just
         // parsed is the one it carries.
@@ -261,7 +267,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     // directory under its final name always carries both a complete rootfs and
     // this marker, so a later pull of the same tag can skip without contacting
     // the registry.
-    std::fs::write(tmp.join("roddare.reference"), image_ref)
+    std::fs::write(tmp.join("roddare.reference"), &marker)
         .with_context(|| format!("writing reference marker in {}", dir.display()))?;
 
     if dir.exists() {
@@ -642,6 +648,22 @@ mod tests {
         publish(&store, "sha256-aaa", "alpine:latest");
         assert_eq!(
             find_for_reference(&store, "alpine:latest"),
+            Some(store.join("sha256-aaa"))
+        );
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn a_marker_written_for_a_short_reference_is_found_by_its_canonical_form() {
+        // The operator writes `alpine`, the lookup compares canonical
+        // references. A marker in the operator's spelling would never match,
+        // so every reconcile would re-pull the image.
+        let store = temp_store("normalized");
+        let canonical = Reference::try_from("alpine").unwrap().to_string();
+        assert_eq!(canonical, "docker.io/library/alpine:latest");
+        publish(&store, "sha256-aaa", &canonical);
+        assert_eq!(
+            find_for_reference(&store, &canonical),
             Some(store.join("sha256-aaa"))
         );
         std::fs::remove_dir_all(&store).unwrap();
