@@ -179,7 +179,12 @@ impl Keeper {
                     );
                 }
             }
+            // Everything in the Volume belongs to the user the Instance runs
+            // as: the image's own `/config` is root-owned, and an image like
+            // magpie writes into `/config/cache` and `/config/home` it did not
+            // create itself.
             let status = Command::new("chown")
+                .arg("-R")
                 .arg(format!("{}:{}", user.0, user.1))
                 .arg(&dir)
                 .status()
