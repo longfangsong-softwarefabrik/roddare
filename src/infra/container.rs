@@ -106,6 +106,12 @@ pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
 
 /// What happened to the container's init process, read from `runc list`.
 pub fn state(service: &str) -> Result<ContainerState> {
+    // runc keeps its records under /run, which a reboot wipes: after one, the
+    // directory is gone and `runc list` fails rather than reporting nothing.
+    // Making it means the answer is "no containers" and the Keeper rebuilds
+    // every Instance from its own state dir (ADR 0003).
+    std::fs::create_dir_all(RUNC_ROOT)
+        .with_context(|| format!("creating runc's state directory {RUNC_ROOT}"))?;
     let output = Command::new("runc")
         .args(["--root", RUNC_ROOT, "list", "--format", "json"])
         .output()
@@ -116,8 +122,7 @@ pub fn state(service: &str) -> Result<ContainerState> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let entries: Vec<serde_json::Value> =
-        serde_json::from_slice(&output.stdout).context("parsing runc list output")?;
+    let entries = parse_list(&output.stdout)?;
 
     for entry in entries {
         if entry["id"].as_str() == Some(service) {
@@ -131,28 +136,52 @@ pub fn state(service: &str) -> Result<ContainerState> {
     Ok(ContainerState::Missing)
 }
 
+/// The entries of `runc list --format json`. runc prints `null` when it holds
+/// no containers at all, which is not an empty array to a JSON parser.
+fn parse_list(output: &[u8]) -> Result<Vec<serde_json::Value>> {
+    let listed: serde_json::Value =
+        serde_json::from_slice(output).context("parsing runc list output")?;
+    match listed {
+        serde_json::Value::Array(entries) => Ok(entries),
+        serde_json::Value::Null => Ok(Vec::new()),
+        other => bail!("unexpected runc list output: {other}"),
+    }
+}
+
 /// Stop and delete one container, then remove its bundle. Best-effort on stop
 /// (it may already be dead); the unmount must happen before the bundle is
-/// deleted, or `remove_dir_all` would recurse into the image store through the
-/// bind mount and destroy shared image data.
+/// deleted, or `remove_dir_all` would delete the container's files through the
+/// mount point.
 pub fn remove(service: &str) -> Result<()> {
     let bundle = bundle_dir(service);
     // Force covers a container that refuses to stop; "does not exist" is fine.
     let _ = run_runc_quiet(&["delete", "--force", service], &bundle);
 
-    if bundle.join("rootfs").exists() {
-        let umount = Command::new("umount")
-            .arg(bundle.join("rootfs"))
-            .status()
-            .context("spawning umount")?;
-        if !umount.success() {
-            // Not mounted (fresh bundle, or already unmounted): fine. A real
-            // failure shows up as remove_dir_all failing below.
-        }
-    }
+    unmount_rootfs(&bundle)?;
     if bundle.exists() {
         std::fs::remove_dir_all(&bundle)
             .with_context(|| format!("removing bundle {}", bundle.display()))?;
+    }
+    Ok(())
+}
+
+/// Detach the bundle's rootfs mount. A container that is still running holds
+/// it, so a plain unmount can fail; the lazy one detaches it from the tree at
+/// once, which is what keeps the `remove_dir_all` that follows from deleting
+/// the container's own files (and leaving whiteouts in the writable layer).
+fn unmount_rootfs(bundle: &Path) -> Result<()> {
+    let rootfs = bundle.join("rootfs");
+    if !rootfs.exists() {
+        return Ok(());
+    }
+    let status = Command::new("umount")
+        .arg(&rootfs)
+        .status()
+        .context("spawning umount")?;
+    if !status.success() {
+        // Busy or already unmounted: lazy covers the first, and a no-op the
+        // second.
+        let _ = Command::new("umount").arg("-l").arg(&rootfs).status();
     }
     Ok(())
 }
@@ -177,11 +206,9 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     let bundle = bundle_dir(spec.service);
 
     if bundle.exists() {
-        // A previous run may have left the rootfs mounted; unmount first so
-        // remove_dir_all cannot touch image data through the mount point.
-        if bundle.join("rootfs").exists() {
-            let _ = Command::new("umount").arg(bundle.join("rootfs")).status();
-        }
+        // A previous run may have left the rootfs mounted; detach it first so
+        // remove_dir_all cannot delete the container's files through it.
+        unmount_rootfs(&bundle)?;
         std::fs::remove_dir_all(&bundle)
             .with_context(|| format!("clearing stale bundle {}", bundle.display()))?;
     }
@@ -519,4 +546,18 @@ mod tests {
     // state() shells out to runc and is exercised end-to-end on the target
     // Machines (see scripts/e2e.sh); unit-testing it here would only test that
     // this dev machine happens to have runc installed.
+
+    #[test]
+    fn runc_list_reading_null_means_no_containers() {
+        // runc prints `null` for an empty list, which is not an empty array.
+        assert!(parse_list(b"null").unwrap().is_empty());
+        assert!(parse_list(b"[]").unwrap().is_empty());
+        assert_eq!(
+            parse_list(br#"[{"id":"web","status":"running"}]"#)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(parse_list(b"not json").is_err());
+    }
 }
