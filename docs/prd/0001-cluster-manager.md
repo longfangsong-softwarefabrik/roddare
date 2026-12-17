@@ -136,6 +136,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 75. As an operator, I want logs capped by size, so that they never fill a **Machine**'s disk.
 76. As an operator, I want to run a command inside a running **Instance** without knowing its **Machine**, so that I can debug in place.
 77. As an operator, I want an **Event** history of what the cluster did and observed (restarts, moves, failed **Runs**, **Machines** lost and returned), so that self-healing does not hide recurring problems.
+78. As an operator, I want each **Event** caused by an operator action to name the **Access key** used, so that I can tell who or what changed something.
 79. As an operator, I want to upgrade roddare itself without any running **Instance** being restarted, so that I am never reluctant to upgrade.
 
 ### Entry points and access
@@ -165,7 +166,7 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - **Secrets**: values cannot be read back through any entry point; replacing one restarts exactly its referencing **Services**.
 - **Tasks**: manual and scheduled starts; no overlap; no make-up of missed starts; retry count honoured; a **Machine** failure mid-**Run** yields a failed **Run**; **Run** history and logs are retained.
 - **Native Services**: every behaviour above except isolation and resource enforcement, on both Linux and macOS **Machines**; **Container Services** are never placed on macOS **Machines**.
-- **Access**: requests from outside the cluster without a valid **Access key** are refused; a revoked key stops working while others continue.
+- **Access**: requests from outside the cluster without a valid **Access key** are refused; a revoked key stops working while others continue; **Events** name the key used.
 - **Upgrade**: upgrading roddare restarts no **Instance**.
 - **Drain**: non-pinned **Services** leave the **Machine** and nothing new is placed on it.
 - **Setup**: a cluster is created with one command and a **Machine** joins with one command, on each supported platform.
@@ -197,4 +198,4 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - A **Service** may briefly run in two places when a **Machine** loses contact without stopping. This is acceptable for non-pinned **Services** and cannot happen to a **Pinned Service**, which never moves.
 - Metrics, long-term log storage and notifications are expected to be covered by software the operator deploys as ordinary **Services**, using the programmatic interface where needed.
 - Routing by domain name and certificate management has moved to PRD 0004 (the official gateway).
-- Stories 78, 82 and 84 have moved to PRD 0003 (in-cluster access to the cluster API, and an SDK); story numbers here are kept so existing references stay valid.
+- Stories 82 and 84 have moved to PRD 0003 (in-cluster access to the cluster API, and an SDK); story numbers here are kept so existing references stay valid.

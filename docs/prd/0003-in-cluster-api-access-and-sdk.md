@@ -20,7 +20,7 @@ An official SDK, maintained with roddare, lets a **Service** use the whole progr
 
 **Native Services** are not promised name-based access in this PRD; they keep the limitation recorded in `CONTEXT.md`.
 
-This PRD also revises PRD 0001: an **Access key** is for operating the cluster from outside, and an **Event** caused by an in-cluster **Service** names that **Service** instead of an **Access key**.
+This PRD also revises PRD 0001: an **Access key** is for operating the cluster from outside.
 
 ## User Stories
 
@@ -34,32 +34,29 @@ This PRD also revises PRD 0001: an **Access key** is for operating the cluster f
 6. As an operator, I want the reserved name to be distinct from **Service** names, so that it never collides with a **Service** I declare.
 7. As an operator, I want the **Coordinator** to remain reachable from outside the cluster the way it is today, so that the command line, the web interface and scripts keep working.
 
-### Trust and attribution
+### Trust
 
-8. As an operator, I want a change made by an in-cluster **Service** to leave an **Event** naming that **Service**, so that I can tell who changed something without managing a credential per **Service**.
-9. As an operator, I want every entry point from outside the cluster to require an **Access key** and all communication to be encrypted, so that another device on the network cannot take over the cluster.
-10. As an operator, I want every **Access key** to still grant the same full power, so that there is still no permission model to maintain.
-11. As an operator, I want an **Event** caused by an outside operator action to name the **Access key** used, so that I can tell who or what changed something.
-12. As an operator, I want it documented that any **Service** can operate the cluster, so that I understand the trust boundary I have chosen.
+8. As an operator, I want every entry point from outside the cluster to require an **Access key** and all communication to be encrypted, so that another device on the network cannot take over the cluster.
+9. As an operator, I want every **Access key** to still grant the same full power, so that there is still no permission model to maintain.
+10. As an operator, I want it documented that any **Service** can operate the cluster, so that I understand the trust boundary I have chosen.
 
 ### The SDK
 
-13. As a **Service** author, I want an officially maintained SDK, so that I do not hand-write HTTP calls against the cluster API.
-14. As a **Service** author, I want the SDK to cover every operation the command line can do, so that a **Service** is never a second-class client of the cluster.
-15. As a **Service** author, I want to read the **Desired state** and the **Observed state** through the SDK, so that a **Service** can react to what the cluster is doing.
-16. As a **Service** author, I want to submit and change **Services**, **Stacks**, **Volumes** and **Secrets** through the SDK, so that a **Service** can operate the cluster on my behalf.
-17. As a **Service** author, I want to read **Events** through the SDK, so that a **Service** can build on the cluster's history.
-18. As a **Service** author, I want the SDK to report failures clearly, so that a **Service** can distinguish a rejected declaration from an unreachable **Coordinator**.
-19. As a **Service** author, I want the SDK to follow the cluster API's versioning, so that upgrading roddare does not silently break a **Service**.
-20. As a **Service** author working in another language, I want the HTTP interface documented, so that I can use it without an official SDK.
-21. As an integrator, I want a documented, stable programmatic interface with the same capabilities as the command line, so that scripts, CI and my own **Services** can operate the cluster.
+11. As a **Service** author, I want an officially maintained SDK, so that I do not hand-write HTTP calls against the cluster API.
+12. As a **Service** author, I want the SDK to cover every operation the command line can do, so that a **Service** is never a second-class client of the cluster.
+13. As a **Service** author, I want to read the **Desired state** and the **Observed state** through the SDK, so that a **Service** can react to what the cluster is doing.
+14. As a **Service** author, I want to submit and change **Services**, **Stacks**, **Volumes** and **Secrets** through the SDK, so that a **Service** can operate the cluster on my behalf.
+15. As a **Service** author, I want the SDK to report failures clearly, so that a **Service** can distinguish a rejected declaration from an unreachable **Coordinator**.
+16. As a **Service** author, I want the SDK to follow the cluster API's versioning, so that upgrading roddare does not silently break a **Service**.
+17. As a **Service** author working in another language, I want the HTTP interface documented, so that I can use it without an official SDK.
+18. As an integrator, I want a documented, stable programmatic interface with the same capabilities as the command line, so that scripts, CI and my own **Services** can operate the cluster.
 
 ## Testing Plans
 
 - **Reachability**: a **Container Service** on every **Machine** reaches the **Coordinator** by the reserved name, with no **Machine port** and no **Access key**.
 - **Moving**: the reserved name keeps working after the **Coordinator** moves to another **Machine**.
 - **Collision**: a **Service** cannot be declared with the reserved name.
-- **Trust**: in-cluster calls succeed without an **Access key**; outside calls without one are refused; an **Event** from an in-cluster change names the **Service**; an **Event** from an outside action names the **Access key**.
+- **Trust**: in-cluster calls succeed without an **Access key**; outside calls without one are refused; outside communication is encrypted.
 - **SDK parity**: every operation available on the command line is available through the SDK.
 - **SDK stability**: a **Service** built against the SDK keeps working across a roddare upgrade within the same API version.
 - **Documentation**: the documented HTTP interface is enough to perform the same operations without the SDK.
@@ -69,11 +66,13 @@ This PRD also revises PRD 0001: an **Access key** is for operating the cluster f
 - Name-based access for **Native Services**.
 - Credentials, tokens or per-**Service** permissions for in-cluster calls.
 - Official SDKs in languages other than the one chosen.
+- **Events** (history and attribution); PRD 0001 story 78 keeps the eventual attribution rule.
 - A general third-party plugin mechanism; this PRD only makes **Services** able to use the cluster API.
 - The gateway itself (PRD 0004) and continuous deployment itself (PRD 0005).
 
 ## Further Notes
 
 - This is the first thing to build under issue #24 and is a prerequisite for PRD 0004 and PRD 0005.
-- Stories 78 (outside **Events** name the **Access key**), 82 (documented, stable programmatic interface) and 84 (outside entry points require an **Access key** and encryption) of PRD 0001 have moved here and were revised so that an in-cluster **Service** needs no **Access key** and is named in **Events** instead. PRD 0001 keeps the numbering gaps with a pointer.
+- Stories 82 (documented, stable programmatic interface) and 84 (outside entry points require an **Access key** and encryption) of PRD 0001 have moved here and were revised so that an in-cluster **Service** needs no **Access key**. PRD 0001 keeps the numbering gaps with a pointer.
+- **Events** are not part of this PRD for now; PRD 0001 story 78 remains the eventual requirement for attribution.
 - `CONTEXT.md` records the relationship: a **Service** inside the cluster reaches the **Coordinator** by a reserved cluster-internal name, wherever the **Coordinator** runs, without an **Access key** and without a **Machine port**; an **Access key** is for operating the cluster from outside.
