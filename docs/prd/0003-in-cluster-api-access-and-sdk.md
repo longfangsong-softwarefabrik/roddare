@@ -36,27 +36,28 @@ This PRD also revises PRD 0001: an **Access key** is for operating the cluster f
 
 ### Trust
 
-8. As an operator, I want every entry point from outside the cluster to require an **Access key** and all communication to be encrypted, so that another device on the network cannot take over the cluster.
-9. As an operator, I want every **Access key** to still grant the same full power, so that there is still no permission model to maintain.
-10. As an operator, I want it documented that any **Service** can operate the cluster, so that I understand the trust boundary I have chosen.
+8. As an operator, I want every entry point from outside the cluster to require an **Access key**, so that another device on the network cannot take over the cluster.
+9. As an operator, I want to enable TLS for outside entry points with a certificate I provide, so that I can protect the **Access key** when the network is not trusted.
+10. As an operator, I want every **Access key** to still grant the same full power, so that there is still no permission model to maintain.
+11. As an operator, I want it documented that any **Service** can operate the cluster, so that I understand the trust boundary I have chosen.
 
 ### The SDK
 
-11. As a **Service** author, I want an officially maintained SDK, so that I do not hand-write HTTP calls against the cluster API.
-12. As a **Service** author, I want the SDK to cover every operation the command line can do, so that a **Service** is never a second-class client of the cluster.
-13. As a **Service** author, I want to read the **Desired state** and the **Observed state** through the SDK, so that a **Service** can react to what the cluster is doing.
-14. As a **Service** author, I want to submit and change **Services**, **Stacks**, **Volumes** and **Secrets** through the SDK, so that a **Service** can operate the cluster on my behalf.
-15. As a **Service** author, I want the SDK to report failures clearly, so that a **Service** can distinguish a rejected declaration from an unreachable **Coordinator**.
-16. As a **Service** author, I want the SDK to follow the cluster API's versioning, so that upgrading roddare does not silently break a **Service**.
-17. As a **Service** author working in another language, I want the HTTP interface documented, so that I can use it without an official SDK.
-18. As an integrator, I want a documented, stable programmatic interface with the same capabilities as the command line, so that scripts, CI and my own **Services** can operate the cluster.
+12. As a **Service** author, I want an officially maintained SDK, so that I do not hand-write HTTP calls against the cluster API.
+13. As a **Service** author, I want the SDK to cover every operation the command line can do, so that a **Service** is never a second-class client of the cluster.
+14. As a **Service** author, I want to read the **Desired state** and the **Observed state** through the SDK, so that a **Service** can react to what the cluster is doing.
+15. As a **Service** author, I want to submit and change **Services**, **Stacks**, **Volumes** and **Secrets** through the SDK, so that a **Service** can operate the cluster on my behalf.
+16. As a **Service** author, I want the SDK to report failures clearly, so that a **Service** can distinguish a rejected declaration from an unreachable **Coordinator**.
+17. As a **Service** author, I want the SDK to follow the cluster API's versioning, so that upgrading roddare does not silently break a **Service**.
+18. As a **Service** author working in another language, I want the HTTP interface documented, so that I can use it without an official SDK.
+19. As an integrator, I want a documented, stable programmatic interface with the same capabilities as the command line, so that scripts, CI and my own **Services** can operate the cluster.
 
 ## Testing Plans
 
 - **Reachability**: a **Container Service** on every **Machine** reaches the **Coordinator** by the reserved name, with no **Machine port** and no **Access key**.
 - **Moving**: the reserved name keeps working after the **Coordinator** moves to another **Machine**.
 - **Collision**: a **Service** cannot be declared with the reserved name.
-- **Trust**: in-cluster calls succeed without an **Access key**; outside calls without one are refused; outside communication is encrypted.
+- **Trust**: in-cluster calls succeed without an **Access key**; outside calls without one are refused; TLS is optional for outside communication.
 - **SDK parity**: every operation available on the command line is available through the SDK.
 - **SDK stability**: a **Service** built against the SDK keeps working across a roddare upgrade within the same API version.
 - **Documentation**: the documented HTTP interface is enough to perform the same operations without the SDK.
@@ -73,6 +74,7 @@ This PRD also revises PRD 0001: an **Access key** is for operating the cluster f
 ## Further Notes
 
 - This is the first thing to build under issue #24 and is a prerequisite for PRD 0004 and PRD 0005.
-- Stories 82 (documented, stable programmatic interface) and 84 (outside entry points require an **Access key** and encryption) of PRD 0001 have moved here and were revised so that an in-cluster **Service** needs no **Access key**. PRD 0001 keeps the numbering gaps with a pointer.
+- Stories 82 (documented, stable programmatic interface) and 84 (outside entry points require an **Access key**, with encryption optional) of PRD 0001 have moved here and were revised so that an in-cluster **Service** needs no **Access key**. PRD 0001 keeps the numbering gaps with a pointer.
 - **Events** are not part of this PRD for now; PRD 0001 story 78 remains the eventual requirement for attribution.
+- Outside entry points use plain HTTP with an **Access key** by default; TLS is optional, with a certificate provided by the operator.
 - `CONTEXT.md` records the relationship: a **Service** inside the cluster reaches the **Coordinator** by a reserved cluster-internal name, wherever the **Coordinator** runs, without an **Access key** and without a **Machine port**; an **Access key** is for operating the cluster from outside.
