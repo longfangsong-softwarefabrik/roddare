@@ -136,16 +136,13 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 75. As an operator, I want logs capped by size, so that they never fill a **Machine**'s disk.
 76. As an operator, I want to run a command inside a running **Instance** without knowing its **Machine**, so that I can debug in place.
 77. As an operator, I want an **Event** history of what the cluster did and observed (restarts, moves, failed **Runs**, **Machines** lost and returned), so that self-healing does not hide recurring problems.
-78. As an operator, I want each **Event** caused by an operator action to name the **Access key** used, so that I can tell who or what changed something.
 79. As an operator, I want to upgrade roddare itself without any running **Instance** being restarted, so that I am never reluctant to upgrade.
 
 ### Entry points and access
 
 80. As an operator, I want a command-line tool that runs on Linux and macOS, so that I can operate the cluster from my own computer.
 81. As an operator, I want a web interface that can do everything the command line can, so that I can choose whichever is convenient.
-82. As an integrator, I want a documented, stable programmatic interface with the same capabilities, so that scripts, CI and my own **Services** can operate the cluster.
 83. As an integrator, I want to read **Events** through the programmatic interface, so that I can build my own notifications.
-84. As an operator, I want every entry point to require an **Access key** and all communication to be encrypted, so that another device on the network cannot take over the cluster.
 85. As an operator, I want joining a **Machine** to require proof of authorization, so that an unknown machine cannot attach itself.
 86. As an operator, I want to create multiple named **Access keys**, one per person or automated system, so that access is attributable.
 87. As an operator, I want to revoke one **Access key** without affecting the others, so that a lost laptop or leaked CI credential is a small incident.
@@ -168,7 +165,7 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - **Secrets**: values cannot be read back through any entry point; replacing one restarts exactly its referencing **Services**.
 - **Tasks**: manual and scheduled starts; no overlap; no make-up of missed starts; retry count honoured; a **Machine** failure mid-**Run** yields a failed **Run**; **Run** history and logs are retained.
 - **Native Services**: every behaviour above except isolation and resource enforcement, on both Linux and macOS **Machines**; **Container Services** are never placed on macOS **Machines**.
-- **Access**: requests without a valid **Access key** are refused; a revoked key stops working while others continue; **Events** name the key used.
+- **Access**: requests from outside the cluster without a valid **Access key** are refused; a revoked key stops working while others continue.
 - **Upgrade**: upgrading roddare restarts no **Instance**.
 - **Drain**: non-pinned **Services** leave the **Machine** and nothing new is placed on it.
 - **Setup**: a cluster is created with one command and a **Machine** joins with one command, on each supported platform.
@@ -183,7 +180,6 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - Network isolation between **Services** or **Stacks**.
 - Declared start order or dependencies between **Services**.
 - Building images from source.
-- Routing by domain name and certificate management.
 - Built-in resource metrics, alerting and pushed notifications.
 - Built-in change history and rollback of the **Desired state**.
 - Running one copy of something on every **Machine**.
@@ -199,4 +195,6 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - The value of the product is measured as much by what an operator does not have to learn as by what it does. A proposed addition should be weighed against the number of concepts in `CONTEXT.md`.
 - Recovery is best-effort throughout. No requirement here promises a recovery time or continuous availability.
 - A **Service** may briefly run in two places when a **Machine** loses contact without stopping. This is acceptable for non-pinned **Services** and cannot happen to a **Pinned Service**, which never moves.
-- Metrics, long-term log storage, notifications and domain-based routing are expected to be covered by software the operator deploys as ordinary **Services**, using the programmatic interface where needed.
+- Metrics, long-term log storage and notifications are expected to be covered by software the operator deploys as ordinary **Services**, using the programmatic interface where needed.
+- Routing by domain name and certificate management has moved to PRD 0004 (the official gateway).
+- Stories 78, 82 and 84 have moved to PRD 0003 (in-cluster access to the cluster API, and an SDK); story numbers here are kept so existing references stay valid.

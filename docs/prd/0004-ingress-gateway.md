@@ -1,0 +1,111 @@
+# PRD 0004: Official ingress gateway
+
+Status: Draft, requirements agreed 2026-12-17
+
+Terms in **bold** are defined in `CONTEXT.md`.
+
+## Problem Statement
+
+A **Machine port** makes one **Service** reachable at a **Machine**'s address and that port. That is enough for a single thing on its own port, but not for serving several **Services** on the ports the outside world expects:
+
+- Several **Services** have to share port 80 and 443, and which one answers depends on the domain name the client asked for.
+- HTTPS needs a certificate for each domain, issued and renewed as domains come and go.
+- Some things are not HTTP at all: a database, a game server, a DNS server, a mail server, reached as raw TCP or UDP.
+- A client outside the cluster should not have to know which **Machine** runs the **Service** or what port it listens on.
+
+PRD 0001 put "routing by domain name and certificate management" out of scope for the core, expecting it to be covered by software the operator deploys as an ordinary **Service**. The operator can do that today, but then every operator builds the same gateway. An officially maintained one, comparable to Traefik, should be available out of the box (issue #25, under issue #24).
+
+## Solution
+
+roddare offers an official gateway **Service**, which the operator installs like any other **Service**. It is not a new cluster concept: it is an ordinary **Service** that knows the cluster through the programmatic interface and the SDK (PRD 0003).
+
+The gateway takes outside traffic and routes it to **Services** by name:
+
+- HTTP and HTTPS traffic is routed by domain name, and TLS is terminated at the gateway.
+- Raw TCP and UDP traffic is routed by the port the gateway listens on.
+- TCP traffic carrying TLS is routed by HostSNI, and TLS is terminated at the gateway.
+
+Certificates are issued and renewed automatically; the operator may also supply certificates by hand. The operator declares the routes in a declarative configuration file kept in a **Volume**, which the gateway watches and applies as it changes. The operator points the domains at the gateway's address and makes ports 80 and 443 reachable from outside; the gateway itself is movable between **Machines**, and the operator may pin it with a **Placement constraint** if a stable address matters.
+
+## User Stories
+
+### Installing and running the gateway
+
+1. As an operator, I want the official gateway to be installed like any other **Service**, so that I learn nothing new to use it.
+2. As an operator, I want the gateway to be an ordinary **Service** that uses the cluster API, so that it needs no special support in the core.
+3. As an operator, I want to expose the gateway to clients outside the cluster with **Machine ports** on 80 and 443, so that it is reachable the same way as any other **Service**.
+4. As an operator, I want the gateway to follow its **Service** if it moves to another **Machine**, so that failover works as it does for every **Service**.
+5. As an operator, I want to pin the gateway to a **Machine** with a **Placement constraint** when I need a stable address, so that the choice is mine.
+6. As an operator, I want the gateway to keep serving while the **Coordinator** is down, so that a management problem does not become an outage.
+7. As an operator, I want it documented that the gateway is a single **Instance**, so that I know there is no high availability.
+
+### Routing HTTP by domain
+
+8. As an operator, I want to route requests for a domain to a **Service** by name, so that clients reach it without knowing its **Machine** or port.
+9. As an operator, I want one gateway to serve several domains to several **Services** on the same ports, so that they share 80 and 443.
+10. As an operator, I want the route to keep working when the target **Service** moves to another **Machine**, so that failover is invisible to clients.
+11. As an operator, I want a route whose target **Service** is not running to return an error to the client, so that a missing backend does not look like a broken gateway.
+12. As an operator, I want requests whose domain matches no route to be refused, so that unintended traffic does not reach a default backend.
+13. As an operator, I want HTTP to be redirected to HTTPS for domains that have a certificate, so that clients reach the secure endpoint.
+
+### TLS
+
+14. As an operator, I want the gateway to obtain certificates for my domains automatically, so that I do not issue and renew them by hand.
+15. As an operator, I want certificates renewed automatically before they expire, so that renewals need no attention.
+16. As an operator, I want HTTP-01 as the default way of proving I control a domain, so that a reachable port 80 is enough.
+17. As an operator, I want DNS-01 as an option, with DNS credentials kept in a **Secret**, so that domains behind a proxy or on port 80 can still get certificates.
+18. As an operator, I want to supply a certificate and key by hand, so that I can use certificates obtained elsewhere.
+19. As an operator, I want certificate acquisition failures to be visible to me, so that I notice a domain that never got its certificate.
+
+### Raw TCP and UDP
+
+20. As an operator, I want to route raw TCP traffic to a **Service** by the port the gateway listens on, so that a TCP **Service** is reachable without a domain.
+21. As an operator, I want to route UDP traffic to a **Service** by the port the gateway listens on, so that a UDP **Service** is reachable the same way.
+22. As an operator, I want to declare several listening ports on the gateway, so that several non-HTTP **Services** can be reached.
+23. As an operator, I want TCP traffic carrying TLS to be routed by HostSNI, so that several TLS **Services** can share one port.
+24. As an operator, I want the gateway to terminate TLS for HostSNI routes, so that the backend receives plain TCP.
+25. As an operator, I want a route whose target **Service** is not running to refuse the connection, so that the client sees the backend is absent.
+26. As an operator, I want TLS passthrough documented as not part of this version, so that I know the gateway decrypts everything it routes.
+
+### Declaring routes
+
+27. As an operator, I want to declare all routes in one declarative configuration file, so that they live in version control and are reviewed like any other declaration.
+28. As an operator, I want the file to live in a **Volume**, so that it survives restarts and is edited like other configuration.
+29. As an operator, I want the gateway to apply changes to the file without being restarted, so that changing a route does not interrupt other traffic.
+30. As an operator, I want a route to name its target **Service** and port, so that the declaration is the same for every **Service** regardless of where it runs.
+31. As an operator, I want an invalid configuration to be reported with a reason and the previous routes to keep serving, so that a typo does not take the gateway down.
+32. As an operator, I want a web interface for routes in the future, so that I can change them without editing a file.
+
+### Operating
+
+33. As an operator, I want the gateway's logs to show which routes are active and where certificates stand, so that I can debug without guessing.
+34. As an operator, I want to remove the gateway like any **Service**, so that nothing special is left behind.
+
+## Testing Plans
+
+- **HTTP routing**: two domains on one gateway reach two **Services**; unknown domains are refused; a target that is not running returns an error.
+- **Moving target**: a route keeps working after its target **Service** moves to another **Machine**.
+- **TLS**: a certificate is obtained automatically for a domain, renewed before expiry, and HTTPS works; a manually supplied certificate also works; HTTP-01 and DNS-01 both work.
+- **Raw TCP and UDP**: TCP and UDP **Services** are reachable by the gateway's listening port.
+- **HostSNI**: two TLS TCP **Services** share one port and are routed by SNI, with TLS terminated at the gateway.
+- **Configuration**: editing the route file applies without restart; an invalid file keeps the previous routes serving and reports a reason.
+- **Movement**: the gateway follows its **Service** when it moves, and can be pinned to a **Machine**.
+- **Reachability**: the gateway is reachable from outside the cluster through **Machine ports** only.
+- **Installation**: the gateway runs as an ordinary **Service** with no special core support.
+
+## Out of Scope
+
+- TLS passthrough for HostSNI routes.
+- High availability, several gateways sharing traffic, or load spreading.
+- Route declarations in the core's **Desired state**; routes belong to the gateway's own configuration.
+- Building a web interface for routes in this version.
+- Automatic DNS record management; the operator points domains at the gateway's address.
+- Certificates or routes for **Services** reached only inside the cluster.
+
+## Further Notes
+
+- The gateway is an ordinary **Service**; `CONTEXT.md` gains no new concept for it.
+- It depends on PRD 0003 for reaching the cluster API and for the SDK.
+- This is issue #25, under issue #24.
+- The operator is responsible for DNS and for making ports 80 and 443 reachable from outside.
+- PRD 0001 listed "routing by domain name and certificate management" as out of scope and expected it to be covered by software the operator deploys as ordinary **Services**; this PRD moves that out-of-scope item into scope as the official gateway.

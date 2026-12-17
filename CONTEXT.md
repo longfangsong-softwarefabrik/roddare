@@ -121,6 +121,7 @@ _Avoid_: Token, account, user, role
 - Changing a **Secret** restarts the **Services** that reference it
 - Automatic actions such as restarts and moves leave **Events**; nothing is pushed to the operator
 - Every **Access key** grants the same full power; an **Event** caused by an operator names the **Access key** used
+- A **Service** inside the cluster reaches the **Coordinator** by a reserved cluster-internal name, wherever the **Coordinator** runs, without an **Access key** and without a **Machine port**; an **Access key** is for operating the cluster from outside
 - A **Secret**'s value can be set and replaced but never read back
 - The command line, the web interface and the programmatic interface can each do everything the others can
 - Whatever was submitted last wins, whichever way it came in; a **Stack** file overrides changes made to its **Services** elsewhere
