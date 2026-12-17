@@ -544,7 +544,7 @@ mod tests {
     }
 
     // state() shells out to runc and is exercised end-to-end on the target
-    // Machines (see scripts/e2e.sh); unit-testing it here would only test that
+    // Machines (see scripts/e2e.py); unit-testing it here would only test that
     // this dev machine happens to have runc installed.
 
     #[test]

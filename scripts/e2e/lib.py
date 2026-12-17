@@ -151,10 +151,21 @@ def service_line(name: str) -> str:
     return ""
 
 
-def service_column(name: str, index: int) -> str:
-    """The whitespace-separated column (1-based) of the `service ls` row for `name`."""
-    fields = service_line(name).split()
-    return fields[index - 1] if len(fields) >= index else ""
+def service_field(name: str, column: str) -> str:
+    """The value of `column` (a `service ls` header, e.g. "MACHINE") for `name`."""
+    lines = roddare("service", "ls", check=False).stdout.splitlines()
+    if not lines:
+        return ""
+    header = lines[0].split()
+    try:
+        index = header.index(column)
+    except ValueError:
+        return ""
+    for row in lines[1:]:
+        fields = row.split()
+        if fields and fields[0] == name:
+            return fields[index] if len(fields) > index else ""
+    return ""
 
 
 # Wait until `service ls` shows a given state for a service. The state column
