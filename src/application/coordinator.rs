@@ -235,6 +235,7 @@ impl CoordinatorAppService {
                 stale: observed.machine_is_stale(name, now),
                 services: desired.service_names_assigned_to(name),
                 subnet_index: desired.machines[name].subnet_index,
+                lan_ip: observed.lan_ip_of(name).map(str::to_string),
             })
             .collect()
     }
@@ -376,6 +377,9 @@ pub struct MachineView {
     /// The Machine's slice of the cluster subnet space: its Instances live on
     /// `10.<subnet_index>.0/24` (ADR 0006).
     pub subnet_index: Option<u8>,
+    /// The Machine's LAN address as last reported by its Keeper; absent until
+    /// the first heartbeat carries it.
+    pub lan_ip: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
