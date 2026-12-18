@@ -67,11 +67,11 @@ impl ImageConfig {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "PascalCase")]
         struct Inner {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::infra::utils::null_as_empty")]
             env: Vec<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::infra::utils::null_as_empty")]
             entrypoint: Vec<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::infra::utils::null_as_empty")]
             cmd: Vec<String>,
             user: Option<String>,
             working_dir: Option<String>,
@@ -782,6 +782,15 @@ mod tests {
         let config = ImageConfig::parse(br#"{"architecture":"amd64"}"#).unwrap();
         assert_eq!(config, ImageConfig::default());
         assert_eq!(config.working_dir(), "/");
+        assert_eq!(config.command(None), None);
+    }
+
+    const NULL_RUN_FIELDS_CONFIG: &str = r#"{"config":{"Env":null,"Entrypoint":null,"Cmd":null}}"#;
+
+    #[test]
+    fn config_with_null_run_fields_is_empty_not_an_error() {
+        let config = ImageConfig::parse(NULL_RUN_FIELDS_CONFIG.as_bytes()).unwrap();
+        assert_eq!(config, ImageConfig::default());
         assert_eq!(config.command(None), None);
     }
 
