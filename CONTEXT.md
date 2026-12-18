@@ -48,6 +48,10 @@ _Avoid_: Affinity, node selector
 A named body of data on one **Machine**'s local disk, existing independently of whatever uses it.
 _Avoid_: Disk, mount, storage
 
+**Declared File**:
+A body of content declared inline in a **Service** or **Task** and mounted read-only at a path in its **Instance**, travelling with the **Desired state**.
+_Avoid_: ConfigMap, config file, embedded file, inline file
+
 **Pinned Service**:
 A **Service** that uses a **Volume**, so it only ever runs on that **Volume**'s **Machine**.
 _Avoid_: StatefulSet, stateful service
@@ -114,6 +118,8 @@ _Avoid_: Token, account, user, role
 - A **Service** moved off a failed **Machine** stays where it landed when that **Machine** returns
 - A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act
 - Several **Services** and **Tasks** may use the same **Volume**; each is thereby bound to its **Machine**
+- A **Declared File** is exported inline in the **Stack** file it was declared in, and changing it restarts the **Instance** that mounts it
+- A **Declared File** and a **Volume** never share a path inside an **Instance**
 - A **Machine** that still holds **Volumes** is not removed from the cluster unless the operator forces it
 - A **Task** follows the same rules as a **Service** (container or native, **Placement constraints**, **Secrets**, **Stack** membership) except that it is not kept alive
 - A **Task** produces one **Run** per start; a scheduled start is skipped while the previous **Run** is still going or the cluster cannot start it, and is never made up later
