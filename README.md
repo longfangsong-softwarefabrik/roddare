@@ -40,9 +40,12 @@ answers at the Machine's address and forwards to the Instance, so a client
 outside the cluster reaches it (`--port 127.0.0.1:3430` keeps it on the Machine
 itself). See `docs/prd/0002-machine-ports.md`.
 
+For the official ingress gateway (HTTP/HTTPS by domain, TLS/ACME, raw TCP/UDP),
+see `docs/gateway.md` and `crates/roddare-gateway/config.example.yaml`.
+
 The command line is only a client of the Coordinator's HTTP/JSON API, so everything it does is available programmatically from day one. Point clients at a remote cluster with `--coordinator <addr>` or `RODDARE_COORDINATOR`.
 
 ## Testing
 
 - Unit tests: `cargo test`
-- End-to-end verification runs against real Machines by hand; see the ADRs in `docs/adr/` for what each change was validated against.
+- End-to-end verification runs against real Machines by hand; see the ADRs in `docs/adr/` for what each change was validated against. The gateway scenarios (`scripts/e2e/scenarios/gateway_*.py`) also need `cargo build --release -p roddare-gateway`.
