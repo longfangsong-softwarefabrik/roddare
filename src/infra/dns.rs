@@ -376,7 +376,10 @@ mod tests {
             });
             let mut stream = TcpStream::connect(addr).await.unwrap();
             let q = query("web.roddare", TYPE_A);
-            stream.write_all(&(q.len() as u16).to_be_bytes()).await.unwrap();
+            stream
+                .write_all(&(q.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
             stream.write_all(&q).await.unwrap();
             let mut len_buf = [0u8; 2];
             stream.read_exact(&mut len_buf).await.unwrap();
