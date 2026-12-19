@@ -13,13 +13,15 @@
    # 在 m1 上编辑 /var/lib/roddare/volumes/gateway/config.yaml
    ```
 
-2. 把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致：
+2. 把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致。若配置里用 `api_key_env: DYNU_API_KEY`，可以用 Secret 提供值：
 
    ```sh
+   roddare secret set dynu-api-key <your-key>
    roddare service run gateway \
      --image ghcr.io/longfangsong/roddare-gateway:latest \
      --port 80 --port 443 --port 5432 --port 8443 --port 5353/udp \
-     --volume gateway:/etc/roddare-gateway
+     --volume gateway:/etc/roddare-gateway \
+     --env-secret DYNU_API_KEY=dynu-api-key
    ```
 
    HTTP 默认监听 80、HTTPS 默认监听 443（可用 `--http-port` / `--https-port` 覆盖，主要用于测试或非 root 运行）；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。
@@ -81,6 +83,6 @@ acme:
 - TLS passthrough 不在本版本范围；HostSNI 路由都在网关终止 TLS。
 - 没有高可用/多副本；网关是单 **Instance**。
 - 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
-- 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
+- `dns_provider` 凭据可以来自 Secret（通过 `api_key_env` 和 `--env-secret`）、普通环境变量，或 Volume 文件（`api_key_file`）。
 - 路由 Web UI 以后再做。
 - 网关监听器默认双栈（IPv6 不可用时回退为仅 IPv4），UDP 上游按目标地址族选择 socket；集群内部 Instance 网络与 `<service>.roddare` 的 A 记录仍为 IPv4。
