@@ -121,32 +121,25 @@ async fn proxy_http(
     };
     *upstream_req.headers_mut() = end_to_end_headers(&parts.headers);
 
-    let upstream_response = match tokio::time::timeout(
-        UPSTREAM_TIMEOUT,
-        state.client().request(upstream_req),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                format!("upstream {target} unreachable: {e}"),
-            );
-        }
-        Err(_) => {
-            return text_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("upstream {target} timed out"),
-            );
-        }
-    };
+    let upstream_response =
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, state.client().request(upstream_req)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream {target} unreachable: {e}"),
+                );
+            }
+            Err(_) => {
+                return text_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("upstream {target} timed out"),
+                );
+            }
+        };
     let status = upstream_response.status();
     let headers = upstream_response.headers().clone();
-    let body = timed_body(
-        upstream_response.into_body(),
-        UPSTREAM_BODY_IDLE_TIMEOUT,
-    );
+    let body = timed_body(upstream_response.into_body(), UPSTREAM_BODY_IDLE_TIMEOUT);
     let mut response = match Response::builder().status(status).body(body) {
         Ok(response) => response,
         Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, "response".into()),
