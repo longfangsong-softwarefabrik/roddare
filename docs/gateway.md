@@ -79,6 +79,7 @@ acme:
 ## 当前限制
 
 - TLS passthrough 不在本版本范围；HostSNI 路由都在网关终止 TLS。
+- 不支持 WebSocket 等需要协议升级（`Connection`/`Upgrade`）的协议：转发时会去掉 hop-by-hop 头，不做升级。
 - 没有高可用/多副本；网关是单 **Instance**。
 - 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
 - 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
