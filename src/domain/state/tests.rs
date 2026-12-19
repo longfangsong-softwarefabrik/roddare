@@ -1223,10 +1223,8 @@ fn secrets_are_referenced_by_name_and_resolved_only_for_keepers() {
     assert!(json.contains("\"DYNU_API_KEY\":{\"secret\":\"dynu-api-key\"}"));
     let back: ServiceSpec = serde_json::from_str(&json).unwrap();
     assert_eq!(back, referenced);
-    let literal: ServiceSpec = serde_json::from_str(
-        r#"{"name":"web","image":"alpine","env":{"A":"1"}}"#,
-    )
-    .unwrap();
+    let literal: ServiceSpec =
+        serde_json::from_str(r#"{"name":"web","image":"alpine","env":{"A":"1"}}"#).unwrap();
     assert_eq!(literal.env["A"], EnvValue::Literal("1".into()));
 }
 
@@ -1254,7 +1252,9 @@ fn a_service_referencing_a_missing_secret_waits_until_it_exists() {
     );
 
     // Creating the Secret lets the waiting Service be placed.
-    state.create_secret("missing".into(), "value".into()).unwrap();
+    state
+        .create_secret("missing".into(), "value".into())
+        .unwrap();
     place_unassigned_services(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
 

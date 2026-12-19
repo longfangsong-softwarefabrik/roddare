@@ -99,9 +99,8 @@ pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> 
     }
     for (key, value) in &spec.env {
         if let EnvValue::Secret(reference) = value {
-            validate_secret_name(&reference.secret).map_err(|e| {
-                format!("environment variable {key:?} references a {e}")
-            })?;
+            validate_secret_name(&reference.secret)
+                .map_err(|e| format!("environment variable {key:?} references a {e}"))?;
         }
     }
     for (i, port) in spec.ports.iter().enumerate() {

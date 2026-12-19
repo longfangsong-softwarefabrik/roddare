@@ -269,8 +269,7 @@ impl DesiredState {
         if self.secrets.contains_key(&name) {
             return Err(format!("secret '{name}' already exists"));
         }
-        self.secrets
-            .insert(name.clone(), Secret { name, value });
+        self.secrets.insert(name.clone(), Secret { name, value });
         Ok(())
     }
 
@@ -390,9 +389,9 @@ impl DesiredState {
 
 /// Whether a Service declaration references a Secret by name.
 fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
-    spec.env.values().any(|value| {
-        matches!(value, EnvValue::Secret(reference) if reference.secret == name)
-    })
+    spec.env
+        .values()
+        .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the
