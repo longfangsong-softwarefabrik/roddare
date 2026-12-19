@@ -25,5 +25,6 @@ pub mod container;
 pub mod dns;
 pub mod image;
 pub mod network;
+pub mod systemd;
 pub mod tls;
 pub mod utils;

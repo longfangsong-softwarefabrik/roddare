@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+const DEFAULT_COORDINATOR: &str = "http://127.0.0.1:7777";
+
 #[derive(Parser)]
 #[command(
     name = "roddare",
@@ -72,17 +74,25 @@ enum Cmd {
         /// PEM private key for optional TLS on the external listener.
         #[arg(long)]
         tls_key: Option<PathBuf>,
+        /// Install and enable a systemd unit so the Coordinator and Keeper
+        /// start at boot.
+        #[arg(long)]
+        install_service: bool,
     },
     /// Add a Machine to an existing cluster and run its Keeper.
     Join {
-        /// Coordinator address, e.g. 192.168.1.10:7777.
-        coordinator_addr: String,
+        /// Coordinator address, e.g. 192.168.1.10:7777. Defaults to
+        /// `--coordinator`.
+        coordinator_addr: Option<String>,
         /// Name of this Machine.
         #[arg(long)]
         name: String,
         /// Custom label for this Machine (k=v), repeatable.
         #[arg(long = "label", short = 'l')]
         labels: Vec<String>,
+        /// Install and enable a systemd unit so the Keeper starts at boot.
+        #[arg(long)]
+        install_service: bool,
     },
     /// Declare and inspect Services.
     Service {
@@ -246,6 +256,37 @@ enum ServiceCmd {
     },
     /// Remove a Service.
     Rm { name: String },
+    /// Install and enable a systemd unit so this Machine runs roddare at boot.
+    Install {
+        /// Coordinator address for a Keeper (same as `join`).
+        coordinator_addr: Option<String>,
+        /// Name of this Machine.
+        #[arg(long)]
+        name: String,
+        /// Address the Coordinator listens on (Coordinator role).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Desired state file (Coordinator role).
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Custom label for this Machine (k=v), repeatable.
+        #[arg(long = "label", short = 'l')]
+        labels: Vec<String>,
+        /// PEM certificate for optional TLS on the external listener.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for optional TLS on the external listener.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// File holding RODDARE_ACCESS_KEY for the unit.
+        #[arg(long)]
+        access_key_file: Option<PathBuf>,
+        /// Role to install: coordinator or keeper (inferred when omitted).
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Remove the systemd unit installed for this Machine.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -317,6 +358,7 @@ async fn main() -> Result<()> {
             labels,
             tls_cert,
             tls_key,
+            install_service,
         } => {
             cmd_init(
                 name,
@@ -327,6 +369,7 @@ async fn main() -> Result<()> {
                 cli.coordinator_cert.clone(),
                 tls_cert,
                 tls_key,
+                install_service,
             )
             .await
         }
@@ -334,13 +377,34 @@ async fn main() -> Result<()> {
             coordinator_addr,
             name,
             labels,
+            install_service,
         } => {
+            let coordinator = normalize_url(
+                coordinator_addr
+                    .as_deref()
+                    .unwrap_or(cli.coordinator.as_str()),
+            );
+            let labels = parse_key_values(&labels)?;
+            let access_key = if install_service {
+                let (key_file, key) = resolve_access_key(cli.access_key.clone(), None);
+                let unit = build_keeper_unit(
+                    &coordinator,
+                    &name,
+                    &labels,
+                    cli.coordinator_cert.as_deref(),
+                    key_file,
+                )?;
+                install_unit(&unit, key.as_deref())?;
+                key.or_else(|| cli.access_key.clone())
+            } else {
+                cli.access_key.clone()
+            };
             let cfg = application::keeper::Config {
                 machine: name,
-                coordinator: normalize_url(&coordinator_addr),
-                labels: parse_key_values(&labels)?,
+                coordinator,
+                labels,
                 state_dir: default_state_dir(),
-                access_key: cli.access_key.clone(),
+                access_key,
                 coordinator_cert: cli.coordinator_cert.clone(),
             };
             // SIGTERM/SIGINT shut the Keeper down cleanly; its Instances keep
@@ -386,6 +450,73 @@ async fn main() -> Result<()> {
             ServiceCmd::Ls { json } => client::list_services(&api, json).await,
             ServiceCmd::Show { name, json } => client::show_service(&api, &name, json).await,
             ServiceCmd::Rm { name } => client::remove_service(&api, &name).await,
+            ServiceCmd::Install {
+                coordinator_addr,
+                name,
+                listen,
+                state,
+                labels,
+                tls_cert,
+                tls_key,
+                access_key_file,
+                role,
+            } => {
+                let labels = parse_key_values(&labels)?;
+                let coordinator_given = coordinator_addr.is_some()
+                    || cli.coordinator != DEFAULT_COORDINATOR
+                    || std::env::args().any(|a| a == "--coordinator");
+                let role = match role.as_deref() {
+                    Some("coordinator") | Some("init") => "coordinator",
+                    Some("keeper") | Some("join") => "keeper",
+                    Some(other) => {
+                        bail!("unknown role {other:?}; expected coordinator or keeper")
+                    }
+                    None if listen.is_some()
+                        || state.is_some()
+                        || tls_cert.is_some()
+                        || tls_key.is_some() =>
+                    {
+                        "coordinator"
+                    }
+                    None if coordinator_given => "keeper",
+                    None => "coordinator",
+                };
+                let (key_file, key) =
+                    resolve_access_key(cli.access_key.clone(), access_key_file.as_deref());
+                let unit = if role == "coordinator" {
+                    build_init_unit(
+                        &name,
+                        listen.as_deref().unwrap_or("127.0.0.1:7777"),
+                        state
+                            .as_deref()
+                            .unwrap_or_else(|| Path::new("desired-state.json")),
+                        &labels,
+                        cli.coordinator_cert.as_deref(),
+                        tls_cert.as_deref(),
+                        tls_key.as_deref(),
+                        key_file,
+                    )?
+                } else {
+                    let coordinator = normalize_url(
+                        coordinator_addr
+                            .as_deref()
+                            .unwrap_or(cli.coordinator.as_str()),
+                    );
+                    build_keeper_unit(
+                        &coordinator,
+                        &name,
+                        &labels,
+                        cli.coordinator_cert.as_deref(),
+                        key_file,
+                    )?
+                };
+                install_unit(&unit, key.as_deref())
+            }
+            ServiceCmd::Uninstall => {
+                infra::systemd::uninstall()?;
+                println!("systemd unit '{}' removed", infra::systemd::UNIT_NAME);
+                Ok(())
+            }
         },
         Cmd::Machine { cmd } => match cmd {
             MachineCmd::Ls { json } => client::list_machines(&api, json).await,
@@ -494,6 +625,7 @@ async fn cmd_init(
     coordinator_cert: Option<PathBuf>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    install_service: bool,
 ) -> Result<()> {
     let mut desired = domain::load(&state_path).await?;
     let initial_key = if desired.access_keys.is_empty() {
@@ -507,6 +639,21 @@ async fn cmd_init(
         None
     };
     let keeper_key = access_key.or(initial_key);
+
+    if install_service {
+        let (key_file, key) = resolve_access_key(keeper_key.clone(), None);
+        let unit = build_init_unit(
+            &name,
+            &listen,
+            &state_path,
+            &labels,
+            coordinator_cert.as_deref(),
+            tls_cert.as_deref(),
+            tls_key.as_deref(),
+            key_file,
+        )?;
+        install_unit(&unit, key.as_deref())?;
+    }
 
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
@@ -637,6 +784,127 @@ async fn cmd_init(
         res = keeper => res,
         _ = shutdown_signal() => Ok(()),
     }
+}
+
+fn resolve_access_key(
+    provided: Option<String>,
+    explicit_file: Option<&Path>,
+) -> (Option<PathBuf>, Option<String>) {
+    let path = explicit_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(infra::systemd::default_access_key_file);
+    let key = provided.or_else(|| infra::systemd::read_access_key_file(&path).ok());
+    let abs = absolute_path(&path).unwrap_or(path);
+    let file = if key.is_some() || abs.exists() {
+        Some(abs)
+    } else {
+        None
+    };
+    (file, key)
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path)
+        .with_context(|| format!("resolving absolute path for {}", path.display()))
+}
+
+fn display_absolute(path: &Path) -> Result<String> {
+    Ok(absolute_path(path)?.display().to_string())
+}
+
+fn unit_environment() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let Ok(dir) = std::env::var("RODDARE_STATE_DIR")
+        && let Ok(path) = absolute_path(Path::new(&dir))
+    {
+        env.insert("RODDARE_STATE_DIR".to_string(), path.display().to_string());
+    }
+    env
+}
+
+fn push_global_unit_args(args: &mut Vec<String>, coordinator_cert: Option<&Path>) -> Result<()> {
+    if let Some(cert) = coordinator_cert {
+        args.push("--coordinator-cert".to_string());
+        args.push(display_absolute(cert)?);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_init_unit(
+    name: &str,
+    listen: &str,
+    state_path: &Path,
+    labels: &BTreeMap<String, String>,
+    coordinator_cert: Option<&Path>,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+    access_key_file: Option<PathBuf>,
+) -> Result<infra::systemd::Unit> {
+    let mut args = Vec::new();
+    push_global_unit_args(&mut args, coordinator_cert)?;
+    args.push("init".to_string());
+    args.push("--name".to_string());
+    args.push(name.to_string());
+    args.push("--listen".to_string());
+    args.push(listen.to_string());
+    args.push("--state".to_string());
+    args.push(display_absolute(state_path)?);
+    for (key, value) in labels {
+        args.push("--label".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    if let Some(cert) = tls_cert {
+        args.push("--tls-cert".to_string());
+        args.push(display_absolute(cert)?);
+    }
+    if let Some(key) = tls_key {
+        args.push("--tls-key".to_string());
+        args.push(display_absolute(key)?);
+    }
+    Ok(infra::systemd::Unit {
+        description: format!("roddare Coordinator and Keeper for {name}"),
+        executable: std::env::current_exe().context("locating the roddare executable")?,
+        args,
+        environment: unit_environment(),
+        access_key_file,
+    })
+}
+
+fn build_keeper_unit(
+    coordinator: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    coordinator_cert: Option<&Path>,
+    access_key_file: Option<PathBuf>,
+) -> Result<infra::systemd::Unit> {
+    let mut args = vec!["--coordinator".to_string(), coordinator.to_string()];
+    push_global_unit_args(&mut args, coordinator_cert)?;
+    args.push("join".to_string());
+    args.push("--name".to_string());
+    args.push(name.to_string());
+    for (key, value) in labels {
+        args.push("--label".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    Ok(infra::systemd::Unit {
+        description: format!("roddare Keeper for {name}"),
+        executable: std::env::current_exe().context("locating the roddare executable")?,
+        args,
+        environment: unit_environment(),
+        access_key_file,
+    })
+}
+
+fn install_unit(unit: &infra::systemd::Unit, access_key: Option<&str>) -> Result<()> {
+    let path = infra::systemd::install(unit, access_key)?;
+    println!("installed systemd unit {}", path.display());
+    println!(
+        "start it with `systemctl start {}`; follow logs with `journalctl -u {} -f`",
+        infra::systemd::UNIT_NAME,
+        infra::systemd::UNIT_NAME
+    );
+    Ok(())
 }
 
 /// Serve the external listener, with TLS when the operator supplied a
