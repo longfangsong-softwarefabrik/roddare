@@ -219,6 +219,24 @@ pub struct VolumeView {
     pub users: Vec<String>,
 }
 
+/// A command to run once inside a running Service's Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    /// The command and its arguments; the first entry is the program inside
+    /// the Instance. Exec is non-interactive: stdin is not forwarded.
+    #[serde(alias = "cmd")]
+    pub command: Vec<String>,
+}
+
+/// The outcome of one exec run: the command's exit status and captured output.
+/// A non-zero `exit_code` is still a successful API call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 /// A Volume to declare: its name and the Machine it lives on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeRequest {
@@ -455,6 +473,21 @@ impl Client {
         self.send(Method::DELETE, &format!("/api/v1/services/{name}"))
             .await?;
         Ok(())
+    }
+
+    pub async fn service_exec(
+        &self,
+        name: &str,
+        command: &[String],
+    ) -> Result<ExecResult, Error> {
+        self.send_json(
+            Method::POST,
+            &format!("/api/v1/services/{name}/exec"),
+            &ExecRequest {
+                command: command.to_vec(),
+            },
+        )
+        .await
     }
 
     // ---- Machines ----

@@ -7,6 +7,7 @@ use roddare_sdk::{
     VolumeView,
 };
 use std::collections::BTreeMap;
+use std::io::Write;
 
 /// `service run` on an existing name updates that Service. The create endpoint
 /// rejects duplicates (story 19), so the client checks first.
@@ -28,6 +29,20 @@ pub async fn upsert_service(client: &Client, spec: &ServiceSpec) -> Result<()> {
 pub async fn remove_service(client: &Client, name: &str) -> Result<()> {
     client.service_delete(name).await?;
     println!("service '{name}' removed");
+    Ok(())
+}
+
+/// `service exec`: run a one-shot command in the Service's Instance, pass its
+/// output through, and exit with the command's own status.
+pub async fn exec_service(client: &Client, name: &str, command: &[String]) -> Result<()> {
+    let result = client.service_exec(name, command).await?;
+    print!("{}", result.stdout);
+    eprint!("{}", result.stderr);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if result.exit_code != 0 {
+        std::process::exit(result.exit_code);
+    }
     Ok(())
 }
 

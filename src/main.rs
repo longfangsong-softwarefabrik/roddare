@@ -246,6 +246,14 @@ enum ServiceCmd {
     },
     /// Remove a Service.
     Rm { name: String },
+    /// Run a one-shot command inside a Service's Instance.
+    Exec {
+        /// Unique Service name.
+        name: String,
+        /// Command to run, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -386,6 +394,12 @@ async fn main() -> Result<()> {
             ServiceCmd::Ls { json } => client::list_services(&api, json).await,
             ServiceCmd::Show { name, json } => client::show_service(&api, &name, json).await,
             ServiceCmd::Rm { name } => client::remove_service(&api, &name).await,
+            ServiceCmd::Exec { name, command } => {
+                if command.is_empty() {
+                    bail!("service exec needs a command after `--`");
+                }
+                client::exec_service(&api, &name, &command).await
+            }
         },
         Cmd::Machine { cmd } => match cmd {
             MachineCmd::Ls { json } => client::list_machines(&api, json).await,

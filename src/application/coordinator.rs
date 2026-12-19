@@ -18,7 +18,9 @@
 //! available programmatically from day one. Lock discipline: always take
 //! `desired` before `observed`, never the reverse.
 
-use super::keeper::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
+use super::keeper::{
+    ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest,
+};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use anyhow::Result;
@@ -30,7 +32,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, ErrorResponse,
-    LabelsRequest, MachineView, ServiceStateView, ServiceView, VolumeRequest, VolumeView,
+    ExecRequest, ExecResult, LabelsRequest, MachineView, ServiceStateView, ServiceView,
+    VolumeRequest, VolumeView,
 };
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -39,6 +42,21 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
+
+/// Exec requests waiting to be carried to a Keeper, and the HTTP callers
+/// waiting for their outcomes. In memory only, like the observed state.
+#[derive(Default)]
+struct ExecQueue {
+    next_id: u64,
+    pending: BTreeMap<u64, PendingExec>,
+    waiters: BTreeMap<u64, tokio::sync::oneshot::Sender<ExecResult>>,
+}
+
+struct PendingExec {
+    machine: String,
+    service: String,
+    command: Vec<String>,
+}
 
 pub struct CoordinatorAppService {
     state_path: PathBuf,
@@ -50,6 +68,8 @@ pub struct CoordinatorAppService {
     /// What Keepers report. In memory only; rebuilt from heartbeats after a
     /// Coordinator restart (ADR 0003).
     observed: tokio::sync::Mutex<ObservedState>,
+    /// One-shot exec commands on their way to Keepers and back.
+    exec: tokio::sync::Mutex<ExecQueue>,
 }
 
 impl CoordinatorAppService {
@@ -59,6 +79,7 @@ impl CoordinatorAppService {
             own_machine,
             desired: tokio::sync::Mutex::new(desired),
             observed: tokio::sync::Mutex::new(ObservedState::default()),
+            exec: tokio::sync::Mutex::new(ExecQueue::default()),
         }
     }
 
@@ -178,7 +199,31 @@ impl CoordinatorAppService {
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
         lan_ip: Option<String>,
+        exec_results: Vec<ExecOutcome>,
     ) -> Result<Option<HeartbeatReply>> {
+        // Deliver finished exec results before collecting pending commands, so
+        // a result and its request never ride the same heartbeat.
+        {
+            let mut exec = self.exec.lock().await;
+            for outcome in exec_results {
+                let matches_machine = exec
+                    .pending
+                    .get(&outcome.id)
+                    .is_some_and(|pending| pending.machine == name);
+                if !matches_machine {
+                    continue;
+                }
+                exec.pending.remove(&outcome.id);
+                if let Some(tx) = exec.waiters.remove(&outcome.id) {
+                    let _ = tx.send(ExecResult {
+                        exit_code: outcome.exit_code,
+                        stdout: outcome.stdout,
+                        stderr: outcome.stderr,
+                    });
+                }
+            }
+        }
+
         let mut desired = self.desired.lock().await;
         if !desired.merge_detected_labels(&name, labels) {
             return Ok(None);
@@ -207,13 +252,65 @@ impl CoordinatorAppService {
         // Peers are computed after recording this heartbeat so a Machine that has
         // just reported its LAN address becomes a route target immediately.
         let peers = domain::routing_peers(&desired, &observed, &name);
+        let exec_requests = {
+            let exec = self.exec.lock().await;
+            exec.pending
+                .iter()
+                .filter(|(_, pending)| pending.machine == name)
+                .map(|(id, pending)| ExecCommand {
+                    id: *id,
+                    service: pending.service.clone(),
+                    command: pending.command.clone(),
+                })
+                .collect()
+        };
         Ok(Some(HeartbeatReply {
             services,
             dns_entries,
             subnet_index,
             peers,
             volumes,
+            exec_requests,
         }))
+    }
+
+    /// Queue a one-shot command for the Instance of Service `name` and wait
+    /// for its Keeper to report the outcome. The request travels to the Keeper
+    /// in a heartbeat response and the result returns in the next heartbeat
+    /// (ADR 0001 — Keepers initiate all communication).
+    pub async fn exec_service(&self, name: String, command: Vec<String>) -> Result<ExecResult> {
+        if command.is_empty() {
+            return Err(anyhow::anyhow!("command must not be empty"));
+        }
+        let machine = {
+            let desired = self.desired.lock().await;
+            let service = desired
+                .services
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("service '{name}' does not exist"))?;
+            service
+                .machine
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("service '{name}' is not assigned to a Machine"))?
+        };
+        let rx = {
+            let mut exec = self.exec.lock().await;
+            let id = exec.next_id;
+            exec.next_id = exec.next_id.wrapping_add(1);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            exec.pending.insert(
+                id,
+                PendingExec {
+                    machine,
+                    service: name,
+                    command,
+                },
+            );
+            exec.waiters.insert(id, tx);
+            rx
+        };
+        rx.await
+            .map_err(|_| anyhow::anyhow!("exec request was dropped before it completed"))
     }
 
     /// Add or remove operator-set labels on a Machine (domain:
@@ -413,6 +510,8 @@ pub struct HeartbeatReply {
     /// The Volumes whose data lives on this Machine: their Keeper keeps a
     /// directory for each of them.
     pub volumes: Vec<String>,
+    /// One-shot exec commands waiting for this Machine's Keeper.
+    pub exec_requests: Vec<ExecCommand>,
 }
 
 // ---- HTTP layer -------------------------------------------------------------
@@ -430,6 +529,7 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
             "/api/v1/services/{name}",
             get(get_service).put(update_service).delete(delete_service),
         )
+        .route("/api/v1/services/{name}/exec", post(exec_service))
         .route("/api/v1/volumes", get(list_volumes).post(create_volume))
         .route("/api/v1/volumes/{name}", delete(delete_volume))
         .route("/api/v1/keys", get(list_keys).post(create_key))
@@ -525,7 +625,13 @@ async fn handle_heartbeat(
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     let reply = match c
-        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip)
+        .handle_heartbeat(
+            name,
+            req.labels,
+            req.instances,
+            req.lan_ip,
+            req.exec_results,
+        )
         .await?
     {
         Some(r) => r,
@@ -537,6 +643,7 @@ async fn handle_heartbeat(
         subnet_index: reply.subnet_index,
         peers: reply.peers,
         volumes: reply.volumes,
+        exec_requests: reply.exec_requests,
     }))
 }
 
@@ -617,6 +724,28 @@ async fn delete_service(
 ) -> Result<StatusCode, ApiError> {
     c.delete_service(name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Run a one-off command inside a Service's Instance. Non-interactive: returns
+/// the command's exit code and captured output.
+async fn exec_service(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    Json(req): Json<ExecRequest>,
+) -> Result<Json<ExecResult>, ApiError> {
+    if req.command.is_empty() {
+        return Err(ApiError::bad_request("command must not be empty"));
+    }
+    match c.exec_service(name.clone(), req.command).await {
+        Ok(result) => Ok(Json(result)),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Service '{name}' does not exist"
+        ))),
+        Err(e) if e.to_string().contains("not assigned") => {
+            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn list_machines(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<MachineView>> {
@@ -733,6 +862,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_requests_travel_through_heartbeats_and_return_their_result() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-exec-test-{}.json",
+            std::process::id()
+        ));
+        let desired = DesiredState::default();
+        let app = Arc::new(CoordinatorAppService::new(
+            path,
+            desired,
+            "m1".to_string(),
+        ));
+        app.join("m1".to_string(), BTreeMap::new(), None)
+            .await
+            .unwrap();
+        let spec = ServiceSpec {
+            name: "web".to_string(),
+            image: "nginx:alpine".to_string(),
+            command: None,
+            env: BTreeMap::new(),
+            user: None,
+            on: Some("m1".to_string()),
+            constraints: Vec::new(),
+            ports: Vec::new(),
+            mounts: Vec::new(),
+            files: Vec::new(),
+        };
+        app.create_service(spec).await.unwrap();
+
+        let exec_app = app.clone();
+        let waiter = tokio::spawn(async move {
+            exec_app
+                .exec_service("web".to_string(), vec!["echo".to_string(), "hi".to_string()])
+                .await
+                .unwrap()
+        });
+
+        // Wait for the HTTP caller to queue its request, then pick it up in a
+        // heartbeat response. It stays pending until the result arrives.
+        let reply = loop {
+            let reply = app
+                .handle_heartbeat(
+                    "m1".to_string(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            if !reply.exec_requests.is_empty() {
+                break reply;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(reply.exec_requests.len(), 1);
+        let request = &reply.exec_requests[0];
+        assert_eq!(request.service, "web");
+        assert_eq!(request.command, vec!["echo", "hi"]);
+
+        let repeated = app
+            .handle_heartbeat(
+                "m1".to_string(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeated.exec_requests.len(), 1);
+        assert_eq!(repeated.exec_requests[0].id, request.id);
+
+        let done = app
+            .handle_heartbeat(
+                "m1".to_string(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                vec![ExecOutcome {
+                    id: request.id,
+                    service: "web".to_string(),
+                    exit_code: 0,
+                    stdout: "hi\n".to_string(),
+                    stderr: String::new(),
+                }],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.exec_requests.is_empty());
+        let result = waiter.await.unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, "hi\n");
+        assert!(result.stderr.is_empty());
+    }
+
+    #[tokio::test]
     async fn heartbeat_dns_entries_include_the_reserved_coordinator_name() {
         let path = std::env::temp_dir().join(format!(
             "roddare-coord-dns-test-{}.json",
@@ -744,7 +972,7 @@ mod tests {
             .await
             .unwrap();
         let reply = app
-            .handle_heartbeat("m1".to_string(), BTreeMap::new(), Vec::new(), None)
+            .handle_heartbeat("m1".to_string(), BTreeMap::new(), Vec::new(), None, Vec::new())
             .await
             .unwrap()
             .unwrap();

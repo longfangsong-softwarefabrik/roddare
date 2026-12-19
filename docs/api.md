@@ -128,6 +128,22 @@ Authorization: Bearer <access-key>
 
 成功返回 `204`，无响应体。
 
+#### `POST /api/v1/services/{name}/exec`
+
+在 Service 的 Instance 中一次性运行一条非交互式命令（不转发 stdin），等待命令结束并返回退出码与捕获的输出：
+
+```json
+{ "command": ["magpie", "gateway-key", "add", "Laptop"] }
+```
+
+成功返回 `200`：
+
+```json
+{ "exit_code": 0, "stdout": "...", "stderr": "..." }
+```
+
+命令本身返回非零退出码仍然是 `200`；Service 不存在返回 `404`，尚未分配到 Machine 返回 `409`。
+
 `ServiceSpec`：
 
 ```json
