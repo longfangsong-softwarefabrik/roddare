@@ -233,31 +233,30 @@ fn spawn_exec(
     tokio::spawn(async move {
         let service = request.service.clone();
         let command = request.command.clone();
-        let outcome = match tokio::task::spawn_blocking(move || container::exec(&service, &command))
-            .await
-        {
-            Ok(Ok(output)) => ExecOutcome {
-                id: request.id,
-                service: request.service.clone(),
-                exit_code: output.exit_code,
-                stdout: output.stdout,
-                stderr: output.stderr,
-            },
-            Ok(Err(e)) => ExecOutcome {
-                id: request.id,
-                service: request.service.clone(),
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("{e:#}"),
-            },
-            Err(e) => ExecOutcome {
-                id: request.id,
-                service: request.service.clone(),
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("exec task failed: {e}"),
-            },
-        };
+        let outcome =
+            match tokio::task::spawn_blocking(move || container::exec(&service, &command)).await {
+                Ok(Ok(output)) => ExecOutcome {
+                    id: request.id,
+                    service: request.service.clone(),
+                    exit_code: output.exit_code,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                },
+                Ok(Err(e)) => ExecOutcome {
+                    id: request.id,
+                    service: request.service.clone(),
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{e:#}"),
+                },
+                Err(e) => ExecOutcome {
+                    id: request.id,
+                    service: request.service.clone(),
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("exec task failed: {e}"),
+                },
+            };
         {
             let mut state = shared.lock().await;
             state.in_flight_execs.remove(&request.id);

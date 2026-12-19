@@ -18,9 +18,7 @@
 //! available programmatically from day one. Lock discipline: always take
 //! `desired` before `observed`, never the reverse.
 
-use super::keeper::{
-    ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest,
-};
+use super::keeper::{ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use anyhow::Result;
@@ -868,11 +866,7 @@ mod tests {
             std::process::id()
         ));
         let desired = DesiredState::default();
-        let app = Arc::new(CoordinatorAppService::new(
-            path,
-            desired,
-            "m1".to_string(),
-        ));
+        let app = Arc::new(CoordinatorAppService::new(path, desired, "m1".to_string()));
         app.join("m1".to_string(), BTreeMap::new(), None)
             .await
             .unwrap();
@@ -893,7 +887,10 @@ mod tests {
         let exec_app = app.clone();
         let waiter = tokio::spawn(async move {
             exec_app
-                .exec_service("web".to_string(), vec!["echo".to_string(), "hi".to_string()])
+                .exec_service(
+                    "web".to_string(),
+                    vec!["echo".to_string(), "hi".to_string()],
+                )
                 .await
                 .unwrap()
         });
@@ -972,7 +969,13 @@ mod tests {
             .await
             .unwrap();
         let reply = app
-            .handle_heartbeat("m1".to_string(), BTreeMap::new(), Vec::new(), None, Vec::new())
+            .handle_heartbeat(
+                "m1".to_string(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
             .await
             .unwrap()
             .unwrap();

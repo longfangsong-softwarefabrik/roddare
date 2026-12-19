@@ -475,11 +475,7 @@ impl Client {
         Ok(())
     }
 
-    pub async fn service_exec(
-        &self,
-        name: &str,
-        command: &[String],
-    ) -> Result<ExecResult, Error> {
+    pub async fn service_exec(&self, name: &str, command: &[String]) -> Result<ExecResult, Error> {
         self.send_json(
             Method::POST,
             &format!("/api/v1/services/{name}/exec"),

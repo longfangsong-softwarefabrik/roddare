@@ -28,9 +28,7 @@ mod host_network;
 mod instance;
 mod reconcile;
 
-pub use heartbeat::{
-    ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest,
-};
+pub use heartbeat::{ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest};
 
 use crate::domain::restart::RestartTracker;
 use crate::domain::{InstanceReport, MachinePort, RoutingPeer, ServiceSpec};
